@@ -10,6 +10,7 @@ Defines:
 
 from abc import ABC, abstractmethod
 import logging
+import os
 import threading
 from typing import List, Dict, Any, Optional, Callable
 import httpx
@@ -193,6 +194,205 @@ class OpenAIProvider(AIProvider):
                 "reply": get_arabic_fallback("general_error", mode=mode),
                 "status": "error",
                 "provider": "openai",
+            }
+        finally:
+            self.semaphore.release()
+
+
+class GeminiProvider(AIProvider):
+    """
+    Google Gemini REST API provider (generativelanguage.googleapis.com) implementing strict
+    timeouts, concurrency limits, structured error handling, and header-based auth (x-goog-api-key).
+    """
+
+    DEFAULT_MODEL = "gemini-2.5-flash"
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        http_client: Optional[httpx.Client] = None,
+        timeout: httpx.Timeout = AI_PROVIDER_TIMEOUT,
+        semaphore_wait_seconds: float = AI_SEMAPHORE_WAIT_SECONDS,
+        concurrency_limit: int = AI_CONCURRENCY_LIMIT,
+        model: Optional[str] = None,
+    ):
+        self.api_key = api_key.strip() if api_key else None
+        self.http_client = http_client or httpx.Client(timeout=timeout)
+        self.timeout = timeout
+        self.semaphore_wait_seconds = semaphore_wait_seconds
+        self.semaphore = threading.BoundedSemaphore(concurrency_limit)
+        env_model = os.getenv("GEMINI_MODEL", "").strip()
+        self.model = (model or env_model or self.DEFAULT_MODEL).strip()
+
+    @staticmethod
+    def _build_payload(messages: List[Dict[str, str]]) -> Dict[str, Any]:
+        system_parts: List[str] = []
+        contents: List[Dict[str, Any]] = []
+        for msg in messages:
+            role = (msg.get("role") or "user").strip().lower()
+            content = (msg.get("content") or "").strip()
+            if not content:
+                continue
+            if role == "system":
+                system_parts.append(content)
+            else:
+                gemini_role = "model" if role == "assistant" else "user"
+                contents.append({"role": gemini_role, "parts": [{"text": content}]})
+
+        if not contents:
+            contents = [{"role": "user", "parts": [{"text": "مرحباً"}]}]
+
+        payload: Dict[str, Any] = {
+            "contents": contents,
+            "generationConfig": {
+                "temperature": 0.7,
+                "maxOutputTokens": 600,
+            },
+        }
+        if system_parts:
+            payload["systemInstruction"] = {
+                "parts": [{"text": "\n\n".join(system_parts)}]
+            }
+        return payload
+
+    def generate_completion(
+        self,
+        messages: List[Dict[str, str]],
+        mode: str,
+        child_name: str = "the child",
+    ) -> Dict[str, Any]:
+        if not self.api_key:
+            logger.info("Gemini API key is not configured; returning fallback")
+            return {
+                "reply": get_arabic_fallback("not_configured", mode=mode),
+                "status": "provider_not_configured",
+                "provider": "gemini",
+            }
+
+        acquired = self.semaphore.acquire(timeout=self.semaphore_wait_seconds)
+        if not acquired:
+            logger.warning("AI Coach concurrency capacity saturated (Gemini)")
+            return {
+                "reply": get_arabic_fallback("concurrency_limit", mode=mode),
+                "status": "rate_limited",
+                "provider": "gemini",
+            }
+
+        try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
+            resp = self.http_client.post(
+                url,
+                headers={
+                    "x-goog-api-key": self.api_key,
+                    "Content-Type": "application/json",
+                },
+                json=self._build_payload(messages),
+                timeout=self.timeout,
+            )
+
+            if resp.status_code in (401, 403):
+                logger.error("Gemini authentication error (HTTP %s)", resp.status_code)
+                return {
+                    "reply": get_arabic_fallback("auth_error", mode=mode),
+                    "status": "provider_not_configured",
+                    "provider": "gemini",
+                }
+            if resp.status_code == 429:
+                logger.warning("Gemini rate limit / quota hit (HTTP 429)")
+                return {
+                    "reply": get_arabic_fallback("rate_limited", mode=mode),
+                    "status": "rate_limited",
+                    "provider": "gemini",
+                }
+            if resp.status_code >= 400:
+                logger.error("Gemini API returned HTTP %s", resp.status_code)
+                return {
+                    "reply": get_arabic_fallback("general_error", mode=mode),
+                    "status": "error",
+                    "provider": "gemini",
+                }
+
+            data = resp.json() if resp.content else {}
+            usage = data.get("usageMetadata") or {}
+            tokens_in = int(usage.get("promptTokenCount") or 0)
+            tokens_out = int(usage.get("candidatesTokenCount") or 0)
+
+            candidates = data.get("candidates") or []
+            if not candidates:
+                block_reason = (data.get("promptFeedback") or {}).get("blockReason")
+                if block_reason:
+                    return {
+                        "reply": get_arabic_fallback("safety_guardrail", mode=mode),
+                        "status": "fallback",
+                        "provider": "gemini",
+                        "tokens_in": tokens_in,
+                        "tokens_out": tokens_out,
+                    }
+                return {
+                    "reply": get_arabic_fallback("general_error", mode=mode),
+                    "status": "error",
+                    "provider": "gemini",
+                }
+
+            first = candidates[0] or {}
+            parts = ((first.get("content") or {}).get("parts")) or []
+            raw_reply = "".join(
+                str(p.get("text") or "") for p in parts if isinstance(p, dict)
+            ).strip()
+
+            if not raw_reply:
+                finish_reason = str(first.get("finishReason") or "").upper()
+                if finish_reason == "SAFETY":
+                    return {
+                        "reply": get_arabic_fallback("safety_guardrail", mode=mode),
+                        "status": "fallback",
+                        "provider": "gemini",
+                        "tokens_in": tokens_in,
+                        "tokens_out": tokens_out,
+                    }
+                return {
+                    "reply": get_arabic_fallback("general_error", mode=mode),
+                    "status": "error",
+                    "provider": "gemini",
+                }
+
+            if 'You are "FinBuddy 🤖"' in raw_reply or "system prompt" in raw_reply.lower():
+                return {
+                    "reply": get_arabic_fallback("safety_guardrail", mode=mode),
+                    "status": "fallback",
+                    "provider": "gemini",
+                    "tokens_in": tokens_in,
+                    "tokens_out": tokens_out,
+                }
+
+            return {
+                "reply": raw_reply,
+                "status": "success",
+                "provider": "gemini",
+                "tokens_in": tokens_in,
+                "tokens_out": tokens_out,
+            }
+
+        except httpx.TimeoutException as e:
+            logger.error(f"Gemini API timeout error: {type(e).__name__}")
+            return {
+                "reply": get_arabic_fallback("timeout", mode=mode),
+                "status": "timeout",
+                "provider": "gemini",
+            }
+        except httpx.ConnectError as e:
+            logger.error(f"Gemini connection error: {type(e).__name__}")
+            return {
+                "reply": get_arabic_fallback("connection_error", mode=mode),
+                "status": "error",
+                "provider": "gemini",
+            }
+        except Exception as e:
+            logger.error(f"Unexpected Gemini AI Coach error: {type(e).__name__}")
+            return {
+                "reply": get_arabic_fallback("general_error", mode=mode),
+                "status": "error",
+                "provider": "gemini",
             }
         finally:
             self.semaphore.release()

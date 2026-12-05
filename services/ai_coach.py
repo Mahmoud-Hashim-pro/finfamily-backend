@@ -34,6 +34,7 @@ from services.ai_quota_store import (
 from services.ai_provider import (
     AIProvider,
     OpenAIProvider,
+    GeminiProvider,
     MockAIProvider,
     AI_PROVIDER_TIMEOUT,
     AI_SEMAPHORE_WAIT_SECONDS,
@@ -48,8 +49,10 @@ load_dotenv(override=False)
 
 raw_key = os.getenv("OPENAI_API_KEY")
 api_key = raw_key.strip() if raw_key else None
+raw_gemini_key = os.getenv("GEMINI_API_KEY")
+gemini_api_key = raw_gemini_key.strip() if raw_gemini_key else None
 
-# BUG-018: Strict 10s provider budget (2s connect + 8s read) and bounded concurrency for OpenAI calls.
+# BUG-018: Strict 10s provider budget (2s connect + 8s read) and bounded concurrency for AI calls.
 # max_retries=0: the SDK default (2 retries + backoff, honouring Retry-After) pushed a hung provider to ~31s,
 # beyond Vercel maxDuration (15s), so the friendly fallback replies never reached the user.
 # Worst case: semaphore wait (2s) + connect (2s) + read (8s) ≈ 12s < 15s.
@@ -62,10 +65,21 @@ _provider: Optional[AIProvider] = None
 
 
 def get_provider() -> AIProvider:
-    """Retrieve the active AI completion provider, initializing or updating OpenAIProvider if client changed."""
+    """Retrieve the active AI completion provider (Gemini when GEMINI_API_KEY is configured, else OpenAI)."""
     global _provider
     if _provider is None:
-        _provider = OpenAIProvider(client=client, timeout=AI_PROVIDER_TIMEOUT)
+        preferred = os.getenv("AI_PROVIDER", "").strip().lower()
+        active_gemini_key = (os.getenv("GEMINI_API_KEY") or gemini_api_key or "").strip() or None
+        if preferred == "openai" and client is not None:
+            _provider = OpenAIProvider(client=client, timeout=AI_PROVIDER_TIMEOUT)
+        elif active_gemini_key and preferred != "openai":
+            _provider = GeminiProvider(
+                api_key=active_gemini_key,
+                http_client=http_client,
+                timeout=AI_PROVIDER_TIMEOUT,
+            )
+        else:
+            _provider = OpenAIProvider(client=client, timeout=AI_PROVIDER_TIMEOUT)
     elif isinstance(_provider, OpenAIProvider) and _provider.client is not client:
         _provider.client = client
     return _provider
