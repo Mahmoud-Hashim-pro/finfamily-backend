@@ -88,6 +88,29 @@ class SecurityBeaconRequest(BaseModel):
     details: Optional[Dict[str, Any]] = None
 
 
+ADMIN_LOGIN_LOCKOUT_MINUTES = 15
+ADMIN_LOGIN_MAX_FAILURES = 5
+
+
+def _check_admin_login_lockout(user_id: str, db: Session) -> None:
+    """DB-backed brute-force lockout for admin login across serverless instances (5 failures in 15 min)."""
+    window_start = datetime.utcnow() - timedelta(minutes=ADMIN_LOGIN_LOCKOUT_MINUTES)
+    recent_fails = (
+        db.query(AuditLog)
+        .filter(
+            AuditLog.actor_id == user_id,
+            AuditLog.action == "admin_login_failed",
+            AuditLog.created_date >= window_start,
+        )
+        .count()
+    )
+    if recent_fails >= ADMIN_LOGIN_MAX_FAILURES:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many failed admin login attempts. Account temporarily locked for 15 minutes.",
+        )
+
+
 def _reject_deactivated_admin(db: Session, user: User, email: str, client_ip: Optional[str]) -> None:
     """Deactivated accounts can never complete admin sign-in, MFA enrollment or recovery-code issuance."""
     if hasattr(user, "is_active") and not user.is_active:
@@ -142,6 +165,9 @@ def admin_login(request: Request, payload: AdminLoginRequest, db: Session = Depe
         )
 
     user = db.query(User).filter(func.lower(User.email) == clean_email).first()
+    if user:
+        _check_admin_login_lockout(user.id, db)
+
     if user and user.password_hash:
         password_ok = verify_password(payload.password, user.password_hash)
     else:

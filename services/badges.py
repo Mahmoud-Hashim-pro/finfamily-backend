@@ -5,12 +5,54 @@ from services.games import GAME_CATALOG
 from services.local_time import local_day_start_utc
 
 BADGE_DEFS = [
-    {"id": "first_chore", "name": "First Steps", "icon": "🥇", "desc": "Completed your first approved chore"},
-    {"id": "game_explorer", "name": "Game Explorer", "icon": "🎮", "desc": "Played every mini-game at least once"},
-    {"id": "perfect_day", "name": "Perfect Day", "icon": "🌟", "desc": "Completed every mini-game in a single day"},
-    {"id": "week_streak", "name": "7-Day Streak", "icon": "🔥", "desc": "7 days in a row of activity"},
-    {"id": "super_saver", "name": "Super Saver", "icon": "🐷", "desc": "Reached a savings goal"},
-    {"id": "big_earner", "name": "Big Earner", "icon": "💰", "desc": "Earned 500 total XP"},
+    {
+        "id": "first_chore",
+        "name": "First Steps",
+        "name_ar": "الخطوات الأولى",
+        "icon": "🥇",
+        "desc": "Completed your first approved chore",
+        "desc_ar": "أتممت أول مهمة تمت الموافقة عليها",
+    },
+    {
+        "id": "game_explorer",
+        "name": "Game Explorer",
+        "name_ar": "مستكشف الألعاب",
+        "icon": "🎮",
+        "desc": "Played every mini-game at least once",
+        "desc_ar": "لعبت كل لعبة تعليمية مرة واحدة على الأقل",
+    },
+    {
+        "id": "perfect_day",
+        "name": "Perfect Day",
+        "name_ar": "اليوم المثالي",
+        "icon": "🌟",
+        "desc": "Completed every mini-game in a single day",
+        "desc_ar": "أتممت جميع الألعاب التعليمية في يوم واحد",
+    },
+    {
+        "id": "week_streak",
+        "name": "7-Day Streak",
+        "name_ar": "سلسلة 7 أيام",
+        "icon": "🔥",
+        "desc": "7 days in a row of activity",
+        "desc_ar": "7 أيام متتالية من النشاط والتعلم",
+    },
+    {
+        "id": "super_saver",
+        "name": "Super Saver",
+        "name_ar": "المدّخر الخارق",
+        "icon": "🐷",
+        "desc": "Reached a savings goal",
+        "desc_ar": "حققت هدف ادخار بالكامل",
+    },
+    {
+        "id": "big_earner",
+        "name": "Big Earner",
+        "name_ar": "النجم المتميّز",
+        "icon": "💰",
+        "desc": "Earned 500 total XP",
+        "desc_ar": "حصلت على 500 نقطة خبرة إجمالاً",
+    },
 ]
 BADGE_BY_ID = {b["id"]: b for b in BADGE_DEFS}
 
@@ -66,7 +108,10 @@ def _has_super_saver(db: Session, child: User) -> bool:
     wallet = db.query(Wallet).filter(Wallet.owner_id == child.id).first()
     if not wallet:
         return False
-    return any(g.current >= g.target for g in wallet.savings_goals)
+    return any(
+        (g.target is not None and g.target > 0) and ((g.current or 0) >= g.target)
+        for g in wallet.savings_goals
+    )
 
 
 def _has_big_earner(db: Session, child: User) -> bool:

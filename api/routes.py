@@ -127,8 +127,9 @@ def chat_ai_coach(
         )
         return {"reply": res.reply, "status": res.status, "request_id": res.request_id}
 
-    # Enforce mode based on authenticated token role (children cannot impersonate parents)
-    chat.mode = "parent" if user.role == "parent" else "child"
+    # Enforce mode based on authenticated token role (children cannot impersonate parents; admins use parent mode)
+    user_role = user.role.value if hasattr(user.role, "value") else str(user.role)
+    chat.mode = "parent" if user_role in ("parent", "admin") else "child"
 
     # Context is built with PII and exact balance redaction
     if chat.mode == "parent":
@@ -151,7 +152,7 @@ def chat_ai_coach(
             )
         else:
             res = AICoachResponse(reply=str(raw), status="success", request_id=req_id)
-        if res.status not in ("emergency_disabled", "spend_ceiling_exceeded", "quota_exceeded", "refusal"):
+        if res.status == "success":
             record_ai_spend(0, 0)
     else:
         res = get_ai_chat_response(
@@ -164,8 +165,8 @@ def chat_ai_coach(
             skip_quota_check=True,
         )
 
-    # Item 27: Refund daily quota if request was refused by moderation or suffered provider timeout/error
-    if res.status in ("refusal", "timeout", "error"):
+    # Item 27: Refund daily quota if request was refused by moderation or failed before generating a valid reply
+    if res.status in ("refusal", "timeout", "error", "provider_not_configured", "rate_limited"):
         refund_daily_quota(str(user.family_id or ""), str(user.id or ""))
 
     return {"reply": res.reply, "status": res.status, "request_id": res.request_id}

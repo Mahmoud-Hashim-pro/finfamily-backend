@@ -883,10 +883,12 @@ def get_ai_chat_response(
     status = completion.get("status", "error")
     provider_name = completion.get("provider", "unknown")
 
-    # Persist AI spend after completion
-    tokens_in = completion.get("tokens_in", 0) if isinstance(completion, dict) else 0
-    tokens_out = completion.get("tokens_out", 0) if isinstance(completion, dict) else 0
-    record_ai_spend(tokens_in=tokens_in, tokens_out=tokens_out)
+    # Persist AI spend only when the provider actually succeeded or billed tokens
+    # (never inflate spend ceiling on provider_not_configured, timeout, rate_limited, or error failures)
+    tokens_in = int(completion.get("tokens_in", 0) or 0) if isinstance(completion, dict) else 0
+    tokens_out = int(completion.get("tokens_out", 0) or 0) if isinstance(completion, dict) else 0
+    if status == "success" or tokens_in > 0 or tokens_out > 0:
+        record_ai_spend(tokens_in=tokens_in, tokens_out=tokens_out)
 
     # Post-generation output safety validation (AI-02 & Output Validator)
     if status == "success" or raw_reply:

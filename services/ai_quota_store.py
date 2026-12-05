@@ -11,6 +11,7 @@ import os
 import time
 import logging
 import sqlite3
+import tempfile
 import threading
 from datetime import datetime, timezone
 from typing import Optional, Tuple, Any, Dict
@@ -183,6 +184,8 @@ def get_redis_client() -> Optional[Any]:
 _sqlite_lock = threading.Lock()
 _sqlite_conn: Optional[sqlite3.Connection] = None
 _current_db_path: Optional[str] = None
+_resolved_db_path_cache: Optional[str] = None
+_resolved_db_path_env_key: Optional[Tuple[Optional[str], bool]] = None
 _sqlite_disabled: bool = False
 _memory_usage_store: Dict[str, Any] = {"quotas": {}, "spend": {}}
 
@@ -191,27 +194,39 @@ def get_db_path() -> str:
     """
     Returns the resolved absolute path to the local SQLite quota store.
     On Vercel / serverless / read-only filesystems, defaults to /tmp.
+    Caches the resolved path per (AI_USAGE_DB_PATH, is_serverless) to avoid
+    per-request filesystem probes and temp-file write races.
     """
+    global _resolved_db_path_cache, _resolved_db_path_env_key
+
     explicit = os.getenv("AI_USAGE_DB_PATH")
-    if explicit:
-        return os.path.abspath(explicit)
-
     # Detect Vercel / AWS Lambda / Read-Only container
-    is_serverless = bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV") or os.getenv("AWS_LAMBDA_FUNCTION_NAME"))
-    if is_serverless:
-        return os.path.join(tempfile.gettempdir(), "ai_usage_store.db")
+    is_serverless = bool(
+        os.getenv("VERCEL") or os.getenv("VERCEL_ENV") or os.getenv("AWS_LAMBDA_FUNCTION_NAME")
+    )
+    env_key = (explicit, is_serverless)
 
-    default_dir = os.path.dirname(os.path.dirname(__file__))
-    try:
-        # Check if project directory is writable
-        test_file = os.path.join(default_dir, ".write_test.tmp")
-        with open(test_file, "w") as f:
-            f.write("test")
-        os.remove(test_file)
-        return os.path.abspath(os.path.join(default_dir, "ai_usage_store.db"))
-    except Exception:
-        # Directory is read-only (e.g. Vercel deployment root)
-        return os.path.join(tempfile.gettempdir(), "ai_usage_store.db")
+    if _resolved_db_path_cache is not None and _resolved_db_path_env_key == env_key:
+        return _resolved_db_path_cache
+
+    if explicit:
+        resolved = os.path.abspath(explicit)
+    elif is_serverless:
+        resolved = os.path.join(tempfile.gettempdir(), "ai_usage_store.db")
+    else:
+        default_dir = os.path.dirname(os.path.dirname(__file__))
+        try:
+            # Check if project directory is writable (race-free anonymous temp file)
+            with tempfile.TemporaryFile(dir=default_dir):
+                pass
+            resolved = os.path.abspath(os.path.join(default_dir, "ai_usage_store.db"))
+        except Exception:
+            # Directory is read-only (e.g. Vercel deployment root)
+            resolved = os.path.join(tempfile.gettempdir(), "ai_usage_store.db")
+
+    _resolved_db_path_cache = resolved
+    _resolved_db_path_env_key = env_key
+    return resolved
 
 
 def _init_sqlite_tables(conn: sqlite3.Connection) -> None:
@@ -244,14 +259,15 @@ def _get_sqlite_connection() -> Optional[sqlite3.Connection]:
     if _sqlite_disabled:
         return None
 
-    db_path = get_db_path()
-    if _sqlite_conn is None or _current_db_path != db_path:
-        if _sqlite_conn is not None:
-            try:
-                _sqlite_conn.close()
-            except Exception:
-                pass
-        try:
+    db_path = "<unresolved>"
+    try:
+        db_path = get_db_path()
+        if _sqlite_conn is None or _current_db_path != db_path:
+            if _sqlite_conn is not None:
+                try:
+                    _sqlite_conn.close()
+                except Exception:
+                    pass
             os.makedirs(os.path.dirname(db_path), exist_ok=True)
             conn = sqlite3.connect(db_path, timeout=10.0, check_same_thread=False)
             try:
@@ -262,16 +278,16 @@ def _get_sqlite_connection() -> Optional[sqlite3.Connection]:
             _init_sqlite_tables(conn)
             _sqlite_conn = conn
             _current_db_path = db_path
-        except Exception as exc:
-            logger.warning("Could not initialize SQLite quota store at %s (%s); falling back to in-memory store", db_path, exc)
-            _sqlite_disabled = True
-            return None
-    return _sqlite_conn
+        return _sqlite_conn
+    except Exception as exc:
+        logger.warning("Could not initialize SQLite quota store at %s (%s); falling back to in-memory store", db_path, exc)
+        _sqlite_disabled = True
+        return None
 
 
 def close_sqlite_connection() -> None:
     """Close active SQLite connection (useful for simulating process restart)."""
-    global _sqlite_conn, _current_db_path, _sqlite_disabled
+    global _sqlite_conn, _current_db_path, _sqlite_disabled, _resolved_db_path_cache, _resolved_db_path_env_key
     with _sqlite_lock:
         if _sqlite_conn is not None:
             try:
@@ -280,6 +296,8 @@ def close_sqlite_connection() -> None:
                 pass
             _sqlite_conn = None
             _current_db_path = None
+        _resolved_db_path_cache = None
+        _resolved_db_path_env_key = None
         _sqlite_disabled = False
 
 

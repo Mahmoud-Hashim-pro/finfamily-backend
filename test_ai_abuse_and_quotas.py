@@ -279,29 +279,35 @@ class TestAIDailyQuotas:
 
     def test_api_route_quota_exceeded(self, monkeypatch):
         """API endpoint /api/ai/coach/chat returns status=quota_exceeded upon limit breach."""
+        from services.ai_provider import MockAIProvider
         monkeypatch.setenv("AI_DAILY_USER_QUOTA", "1")
-        data = _make_test_family_and_tokens()
+        orig_provider = ai_coach._provider
+        ai_coach.set_provider(MockAIProvider(default_reply="فكرة رائعة للتوفير!"))
+        try:
+            data = _make_test_family_and_tokens()
 
-        # 1st request succeeds and passes quota check
-        res1 = test_client.post(
-            "/api/ai/coach/chat",
-            json={"message": "أول رسالة اليوم"},
-            headers={"Authorization": f"Bearer {data['child_token']}"},
-        )
-        assert res1.status_code == 200
-        assert res1.json()["status"] in ("success", "fallback", "provider_not_configured")
+            # 1st request succeeds and consumes the daily user quota
+            res1 = test_client.post(
+                "/api/ai/coach/chat",
+                json={"message": "أول رسالة اليوم"},
+                headers={"Authorization": f"Bearer {data['child_token']}"},
+            )
+            assert res1.status_code == 200
+            assert res1.json()["status"] == "success"
 
-        # 2nd request exceeds daily user quota
-        res2 = test_client.post(
-            "/api/ai/coach/chat",
-            json={"message": "ثاني رسالة اليوم"},
-            headers={"Authorization": f"Bearer {data['child_token']}"},
-        )
-        assert res2.status_code == 200
-        body = res2.json()
-        assert body["status"] == "quota_exceeded"
-        assert body["reply"] == "تم الوصول للحد اليومي المسموح به لمحادثات المساعد الذكي للأسرة. يُرجى المحاولة غداً."
-        assert "request_id" in body
+            # 2nd request exceeds daily user quota
+            res2 = test_client.post(
+                "/api/ai/coach/chat",
+                json={"message": "ثاني رسالة اليوم"},
+                headers={"Authorization": f"Bearer {data['child_token']}"},
+            )
+            assert res2.status_code == 200
+            body = res2.json()
+            assert body["status"] == "quota_exceeded"
+            assert body["reply"] == "تم الوصول للحد اليومي المسموح به لمحادثات المساعد الذكي للأسرة. يُرجى المحاولة غداً."
+            assert "request_id" in body
+        finally:
+            ai_coach.set_provider(orig_provider)
 
     def test_quota_concurrency_thread_safety(self, monkeypatch):
         """Concurrent requests respect the quota without race condition leaks."""
@@ -498,4 +504,111 @@ class TestAIMonthlySpendCeilingAndPersistentQuotas:
         # Check third request increments correctly without resetting to 0
         ok3, _ = check_and_increment_daily_quota(fam_id, u_id)
         assert ok3 is True
+
+    def test_vercel_serverless_get_db_path_and_quota_no_name_error(self, monkeypatch):
+        """P0: On Vercel (VERCEL=1), get_db_path() resolves tempdir cleanly without NameError and caches path."""
+        import tempfile
+        import services.ai_quota_store as qs
+
+        monkeypatch.delenv("AI_USAGE_DB_PATH", raising=False)
+        monkeypatch.setenv("VERCEL", "1")
+        close_sqlite_connection()
+        try:
+            resolved = qs.get_db_path()
+            assert os.path.dirname(resolved) == tempfile.gettempdir()
+            assert os.path.basename(resolved) == "ai_usage_store.db"
+            # Second call hits cache cleanly
+            assert qs.get_db_path() == resolved
+
+            fam_id = f"vercel-fam-{uuid.uuid4().hex[:6]}"
+            u_id = f"vercel-user-{uuid.uuid4().hex[:6]}"
+            ok, reason = check_and_increment_daily_quota(fam_id, u_id)
+            assert ok is True
+            assert reason == ""
+
+            # Changing AI_USAGE_DB_PATH invalidates cache
+            custom_path = os.path.join(tempfile.gettempdir(), f"custom_ai_{uuid.uuid4().hex[:6]}.db")
+            monkeypatch.setenv("AI_USAGE_DB_PATH", custom_path)
+            assert qs.get_db_path() == os.path.abspath(custom_path)
+        finally:
+            close_sqlite_connection()
+
+    @pytest.mark.parametrize("fail_status", ["provider_not_configured", "timeout", "rate_limited", "error"])
+    def test_failed_provider_responses_do_not_record_spend_and_refund_quota(self, monkeypatch, fail_status):
+        """P0/P1: Non-success provider outcomes must not inflate spend ceiling and must refund daily quota."""
+        from services.ai_provider import MockAIProvider
+
+        reset_quota_store()
+        monkeypatch.setenv("AI_DAILY_USER_QUOTA", "1")
+        orig_provider = ai_coach._provider
+        ai_coach.set_provider(MockAIProvider(default_reply="fallback msg", default_status=fail_status))
+        try:
+            data = _make_test_family_and_tokens()
+            spend_before = get_current_monthly_spend()
+
+            # 1st failed attempt: should refund quota and NOT record spend
+            res1 = test_client.post(
+                "/api/ai/coach/chat",
+                json={"message": "أريد نصيحة ادخار"},
+                headers={"Authorization": f"Bearer {data['child_token']}"},
+            )
+            assert res1.status_code == 200
+            assert res1.json()["status"] == fail_status
+            assert get_current_monthly_spend() == spend_before
+
+            # 2nd attempt with working provider: still allowed because 1st attempt was refunded!
+            ai_coach.set_provider(MockAIProvider(default_reply="وفر 20 جنيهاً أسبوعياً!", default_status="success"))
+            res2 = test_client.post(
+                "/api/ai/coach/chat",
+                json={"message": "أريد نصيحة ادخار"},
+                headers={"Authorization": f"Bearer {data['child_token']}"},
+            )
+            assert res2.status_code == 200
+            assert res2.json()["status"] == "success"
+            assert get_current_monthly_spend() > spend_before
+        finally:
+            ai_coach.set_provider(orig_provider)
+
+    def test_admin_role_routed_to_parent_mode_in_ai_coach(self, monkeypatch):
+        """P1: Admin role calling /api/ai/coach/chat must be routed to parent mode, not child mode."""
+        from services.ai_provider import MockAIProvider
+
+        mock = MockAIProvider(default_reply="تحليل مالي إداري للأسرة.")
+        orig_provider = ai_coach._provider
+        ai_coach.set_provider(mock)
+
+        suffix = uuid.uuid4().hex[:8]
+        db = SessionLocal()
+        try:
+            fam = Family(name=f"Admin AI Fam {suffix}", family_code=f"AA{suffix[:4].upper()}")
+            db.add(fam)
+            db.flush()
+            admin = User(
+                family_id=fam.id,
+                role=UserRole.admin,
+                full_name=f"Admin {suffix}",
+                email=f"admin.ai.{suffix}@finfamily.test",
+                is_active=True,
+                token_version=1,
+            )
+            db.add(admin)
+            db.commit()
+            admin_token = create_access_token(
+                data={"sub": str(admin.id), "role": "admin", "family_id": str(fam.id), "token_version": 1}
+            )
+        finally:
+            db.close()
+
+        try:
+            res = test_client.post(
+                "/api/ai/coach/chat",
+                json={"message": "كيف أتابع مصروفات الأسرة؟", "mode": "child"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+            assert res.status_code == 200
+            assert res.json()["status"] == "success"
+            assert len(mock.calls) == 1
+            assert mock.calls[0]["mode"] == "parent"
+        finally:
+            ai_coach.set_provider(orig_provider)
 

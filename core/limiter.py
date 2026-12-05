@@ -147,6 +147,27 @@ def get_client_ip(request: Request) -> str:
     return "127.0.0.1"
 
 
+def _sanitize_storage_uri(uri: Optional[str]) -> str:
+    """Strip credentials (user:pass@) from storage URIs so secrets are never logged."""
+    if not uri:
+        return ""
+    try:
+        from urllib.parse import urlsplit, urlunsplit
+        parts = urlsplit(uri)
+        if parts.username is not None or parts.password is not None:
+            host = parts.hostname or ""
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            netloc = f"{host}:{parts.port}" if parts.port else host
+            return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+        return uri
+    except Exception:
+        if "://" in uri and "@" in uri:
+            scheme, rest = uri.split("://", 1)
+            return f"{scheme}://{rest.split('@', 1)[-1]}"
+        return "<redacted>"
+
+
 def init_limiter(storage_uri: Optional[str] = None) -> Limiter:
     """
     Initialize rate limiter with shared Redis storage if URI is configured,
@@ -155,6 +176,7 @@ def init_limiter(storage_uri: Optional[str] = None) -> Limiter:
     if not storage_uri:
         return Limiter(key_func=get_client_ip)
 
+    safe_uri = _sanitize_storage_uri(storage_uri)
     try:
         connect_timeout = float(os.getenv("RATELIMIT_REDIS_CONNECT_TIMEOUT", "1.0"))
         socket_timeout = float(os.getenv("RATELIMIT_REDIS_TIMEOUT", "1.0"))
@@ -169,13 +191,14 @@ def init_limiter(storage_uri: Optional[str] = None) -> Limiter:
             in_memory_fallback_enabled=True,
             swallow_errors=True,
         )
-        logger.info("Initialized shared rate limiter storage from STORAGE_URI: %s", storage_uri)
+        logger.info("Initialized shared rate limiter storage from STORAGE_URI: %s", safe_uri)
         return lim
     except Exception as exc:
+        safe_err = str(exc).replace(storage_uri, safe_uri)
         logger.warning(
             "Failed to initialize rate limit storage from '%s' (%s). Falling back to in-memory storage.",
-            storage_uri,
-            exc,
+            safe_uri,
+            safe_err,
         )
         return Limiter(key_func=get_client_ip)
 

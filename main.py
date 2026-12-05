@@ -1,6 +1,8 @@
 import os
+import time
 import logging
 from contextlib import asynccontextmanager
+from typing import Optional
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -28,6 +30,8 @@ is_prod = is_production()
 
 # Database readiness and health state tracking
 db_healthy = False
+_readiness_last_checked: Optional[float] = None
+READINESS_CACHE_TTL_SECONDS: float = 60.0
 
 # Critical domain tables and columns required for production integrity
 CRITICAL_SCHEMA_COLUMNS = {
@@ -327,7 +331,7 @@ def ensure_schema_compatibility(target_engine):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global db_healthy
+    global db_healthy, _readiness_last_checked
     # Validate production required secrets and configurations
     try:
         validate_production_configuration()
@@ -353,6 +357,7 @@ async def lifespan(app: FastAPI):
             logger.info("Production mode: Automatic Base.metadata.create_all() suppressed. Verifying schema readiness...")
             is_ready, msg = verify_database_readiness(engine, is_production_mode=True)
             db_healthy = is_ready
+            _readiness_last_checked = time.monotonic()
             if not is_ready:
                 logger.critical(f"Production database schema readiness failed: {msg}")
                 if os.getenv("STRICT_DB_READINESS_ABORT", "false").strip().lower() in ("true", "1"):
@@ -366,12 +371,14 @@ async def lifespan(app: FastAPI):
                 Base.metadata.create_all(bind=engine)
                 is_ready, msg = verify_database_readiness(engine, is_production_mode=False)
                 db_healthy = is_ready
+                _readiness_last_checked = time.monotonic()
                 if not is_ready:
                     logger.error(f"Post-initialization schema check failed: {msg}")
                 else:
                     logger.info("Database schema verified and initialized successfully.")
             except Exception as e:
                 db_healthy = False
+                _readiness_last_checked = time.monotonic()
                 logger.error(f"Database initialization failed during startup: {e}", exc_info=True)
                 if is_prod:
                     raise RuntimeError(f"Database initialization failed in production: {e}") from e
@@ -379,6 +386,7 @@ async def lifespan(app: FastAPI):
         logger.info("SKIP_DB_INIT active: verifying database schema and migration readiness...")
         is_ready, msg = verify_database_readiness(engine, is_production_mode=is_prod)
         db_healthy = is_ready
+        _readiness_last_checked = time.monotonic()
         if not is_ready:
             logger.error(f"Database readiness check failed under SKIP_DB_INIT: {msg}")
             if is_prod and os.getenv("STRICT_DB_READINESS_ABORT", "false").strip().lower() in ("true", "1"):
@@ -409,11 +417,18 @@ def read_root():
         logger.warning(f"Active health check ping failed: {e}")
         is_live = False
 
-    # Check database readiness dynamically if db_healthy has not been established by lifespan
-    global db_healthy
+    # Check database readiness dynamically with a 60s TTL cache when db_healthy is False
+    # so degraded instances don't run 30+ SQLAlchemy reflection queries on every request.
+    global db_healthy, _readiness_last_checked
     current_health = db_healthy
-    if not current_health and is_live:
+    now_mono = time.monotonic()
+    should_recheck = (
+        _readiness_last_checked is None
+        or (now_mono - _readiness_last_checked) >= READINESS_CACHE_TTL_SECONDS
+    )
+    if not current_health and is_live and should_recheck:
         is_ready, _ = verify_database_readiness(engine, is_production_mode=is_prod)
+        _readiness_last_checked = now_mono
         if is_ready:
             current_health = True
             db_healthy = True
@@ -424,12 +439,36 @@ def read_root():
         "status": status_str,
         "service": "FinFamily API",
         "docs": None if is_prod else "/docs",
-        "version": os.getenv("APP_VERSION", "1.1.8")
+        "version": os.getenv("APP_VERSION", "1.2.0")
     }
     return JSONResponse(
         status_code=200 if is_live else 503,
         content=content
     )
+
+
+@app.get("/health/live")
+def health_live():
+    """Fast liveness probe executing a lightweight SELECT 1 ping."""
+    from sqlalchemy import text
+    from fastapi.responses import JSONResponse
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        return JSONResponse(status_code=200, content={"status": "alive"})
+    except Exception as e:
+        logger.warning(f"Liveness check ping failed: {e}")
+        return JSONResponse(status_code=503, content={"status": "unhealthy"})
+
+
+@app.get("/health/ready")
+def health_ready():
+    """Readiness probe returning 200 when database readiness is established, else 503."""
+    from fastapi.responses import JSONResponse
+    if db_healthy:
+        return JSONResponse(status_code=200, content={"status": "ready", "db_healthy": True})
+    return JSONResponse(status_code=503, content={"status": "not_ready", "db_healthy": False})
+
 
 # SHA-256 لكل APK منشور على GitHub Releases (v{version}/app-release.apk)
 RELEASE_APK_SHA256 = {
@@ -438,6 +477,8 @@ RELEASE_APK_SHA256 = {
     "1.1.6": "d8cc70f806ddb990ba2905ccd96c1367dbd56541c09e4c189b5b243e72dd0be9",
     "1.1.7": "9922e96d197607a9779df5282b8ab263c965b11eb5eb3d0526e0339d2c5ae0fa",
     "1.1.8": "1cd5f2fc7302137a5264021cc4b4f11242e422f9ffcfabc1f78136b34d3b9bb4",
+    "1.1.9": "c74a9524b31d2e9f1d6beb0399cdcc7392ba62e387a578a9437a953e08921a55",
+    "1.2.0": "c552884c3642264fed80f2eb2b0c614e6c08722e86f9f06c849b41c744cca7f3",
 }
 
 
@@ -445,9 +486,9 @@ RELEASE_APK_SHA256 = {
 @app.get("/api/app/version")
 @app.get("/app/version")
 def get_app_version():
-    # FF-05 & FF-31: Default version matching current production release (1.1.8 build 16)
-    version = os.getenv("APP_VERSION", "1.1.8")
-    build_num = int(os.getenv("APP_BUILD_NUMBER", "16"))
+    # FF-05 & FF-31: Default version matching current production release (1.2.0 build 18)
+    version = os.getenv("APP_VERSION", "1.2.0")
+    build_num = int(os.getenv("APP_BUILD_NUMBER", "18"))
     min_version = os.getenv("MIN_SUPPORTED_VERSION", "1.0.0")
     download_url = os.getenv(
         "APP_DOWNLOAD_URL",
@@ -551,7 +592,39 @@ class AIPayloadLimitASGIMiddleware:
         await self.app(scope, receive, send)
 
 
+SECURITY_RESPONSE_HEADERS = (
+    (b"x-content-type-options", b"nosniff"),
+    (b"x-frame-options", b"DENY"),
+    (b"referrer-policy", b"strict-origin-when-cross-origin"),
+    (b"permissions-policy", b"geolocation=(), microphone=(), camera=()"),
+)
+
+
+class SecurityHeadersASGIMiddleware:
+    """Lightweight pure ASGI middleware adding standard HTTP security headers to all responses."""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_security_headers(message):
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                existing_names = {k.lower() for k, _ in headers}
+                for h_name, h_val in SECURITY_RESPONSE_HEADERS:
+                    if h_name not in existing_names:
+                        headers.append((h_name, h_val))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_security_headers)
+
+
 app.add_middleware(AIPayloadLimitASGIMiddleware)
+app.add_middleware(SecurityHeadersASGIMiddleware)
 
 # Rate limiting — بيحمي بالذات الـ login endpoints من Brute-force
 app.state.limiter = limiter

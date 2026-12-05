@@ -1741,7 +1741,7 @@ def me(user: User = Depends(get_current_user)):
     return user
 
 @router.post("/logout")
-@router.post("/api/auth/logout")
+@auth_compat_router.post("/logout")
 def logout_user(
     request: Request,
     current_user: User = Depends(get_current_user),

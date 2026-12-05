@@ -1,9 +1,10 @@
+import hashlib
 import math
 from datetime import datetime, timedelta
 from typing import Optional, List, Dict, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
 from sqlalchemy.exc import IntegrityError
@@ -30,7 +31,7 @@ from services.games import (
     compute_reward, is_passing_game, PERFECT_DAY_BONUS_XP, PERFECT_DAY_BONUS_COINS, PERFECT_DAY_BONUS_DESC,
 )
 from services.streaks import touch_streak
-from services.badges import BADGE_DEFS, check_and_award_badges, has_perfect_day
+from services.badges import BADGE_DEFS, BADGE_BY_ID, check_and_award_badges, has_perfect_day
 from services.local_time import local_day_start_utc, to_local, to_local_date
 from schemas.insights import InsightOut, ActivityOut
 from schemas.audit import AuditLogOut
@@ -1326,7 +1327,16 @@ def complete_game(payload: GameCompleteRequest, child: User = Depends(require_ch
     db.refresh(wallet)
 
     badge_out = [
-        BadgeOut(id=b["id"], name=b["name"], icon=b["icon"], desc=b["desc"], unlocked=True, unlocked_date=datetime.utcnow())
+        BadgeOut(
+            id=b["id"],
+            name=b["name"],
+            name_ar=b.get("name_ar"),
+            icon=b["icon"],
+            desc=b["desc"],
+            desc_ar=b.get("desc_ar"),
+            unlocked=True,
+            unlocked_date=datetime.utcnow(),
+        )
         for b in newly_unlocked
     ]
 
@@ -1399,6 +1409,7 @@ def complete_lesson(payload: LessonCompleteRequest, child: User = Depends(requir
             "xp_awarded": 0,
             "current_xp": child.xp,
             "current_level": child.level,
+            "current_streak": child.streak or 0,
         }
 
     try:
@@ -1416,6 +1427,7 @@ def complete_lesson(payload: LessonCompleteRequest, child: User = Depends(requir
             "xp_awarded": 0,
             "current_xp": child.xp,
             "current_level": child.level,
+            "current_streak": child.streak or 0,
         }
 
     leveled_up = apply_xp(child, server_xp)
@@ -1432,8 +1444,18 @@ def complete_lesson(payload: LessonCompleteRequest, child: User = Depends(requir
         "leveled_up": leveled_up,
         "current_xp": child.xp,
         "current_level": child.level,
+        "current_streak": child.streak or 0,
         "newly_unlocked_badges": [
-            BadgeOut(id=b["id"], name=b["name"], icon=b["icon"], desc=b["desc"], unlocked=True, unlocked_date=datetime.utcnow())
+            BadgeOut(
+                id=b["id"],
+                name=b["name"],
+                name_ar=b.get("name_ar"),
+                icon=b["icon"],
+                desc=b["desc"],
+                desc_ar=b.get("desc_ar"),
+                unlocked=True,
+                unlocked_date=datetime.utcnow(),
+            )
             for b in newly_unlocked
         ],
     }
@@ -1444,8 +1466,14 @@ def my_badges(child: User = Depends(require_child), db: Session = Depends(get_db
     unlocked = {b.badge_id: b.unlocked_date for b in db.query(UserBadge).filter(UserBadge.user_id == child.id).all()}
     return [
         BadgeOut(
-            id=bd["id"], name=bd["name"], icon=bd["icon"], desc=bd["desc"],
-            unlocked=bd["id"] in unlocked, unlocked_date=unlocked.get(bd["id"]),
+            id=bd["id"],
+            name=bd["name"],
+            name_ar=bd.get("name_ar"),
+            icon=bd["icon"],
+            desc=bd["desc"],
+            desc_ar=bd.get("desc_ar"),
+            unlocked=bd["id"] in unlocked,
+            unlocked_date=unlocked.get(bd["id"]),
         )
         for bd in BADGE_DEFS
     ]
@@ -1542,3 +1570,554 @@ def get_family_overview(parent: User = Depends(require_parent), db: Session = De
         "children": children_out,
         "recent_transactions": txns_out,
     }
+
+
+# ---------------------------------------------------------------------------
+# Notifications Feed & Device Token Registration (Stateless Live Aggregation)
+# ---------------------------------------------------------------------------
+
+_NOTIF_LIMIT_PERIOD_AR = {
+    "daily": "اليومي",
+    "weekly": "الأسبوعي",
+    "monthly": "الشهري",
+}
+
+_SECURITY_ACTION_LABELS = {
+    "login_failed": ("Failed sign-in attempt on family account", "محاولة تسجيل دخول فاشلة على حساب العائلة"),
+    "child_pin_failed": ("Failed child PIN attempt", "محاولة إدخال رقم سري خاطئ لحساب طفل"),
+    "mfa_failed": ("Failed two-factor verification attempt", "محاولة تحقق ثنائي فاشلة"),
+    "admin_card_status_override": ("Card status updated by support", "تم تحديث حالة بطاقة عبر الدعم"),
+}
+
+
+class DeviceTokenRegisterRequest(BaseModel):
+    token: str
+    platform: str
+    device_name: Optional[str] = Field(default=None, max_length=120)
+
+    @field_validator("token")
+    @classmethod
+    def validate_token(cls, v: str) -> str:
+        clean = (v or "").strip()
+        if len(clean) < 10 or len(clean) > 512:
+            raise ValueError("Device token length must be between 10 and 512 characters")
+        return clean
+
+    @field_validator("platform")
+    @classmethod
+    def validate_platform(cls, v: str) -> str:
+        clean = (v or "").strip().lower()
+        if clean not in ("android", "ios"):
+            raise ValueError("Platform must be 'android' or 'ios'")
+        return clean
+
+
+def _notif_item(
+    *,
+    item_id: str,
+    notif_type: str,
+    severity: str,
+    title: str,
+    title_ar: str,
+    body: str,
+    body_ar: str,
+    created_at: Optional[datetime],
+    route: str,
+) -> Dict[str, Any]:
+    ts = created_at or datetime.utcnow()
+    return {
+        "id": item_id,
+        "type": notif_type,
+        "severity": severity,
+        "title": title,
+        "title_ar": title_ar,
+        "body": body,
+        "body_ar": body_ar,
+        "created_at": ts.isoformat(),
+        "route": route,
+        "_sort_ts": ts,
+    }
+
+
+@router.get("/notifications")
+def get_notifications(
+    limit: int = Query(50, ge=1, le=100),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Live, stateless notification center aggregated directly from family DB tables
+    (Mission, CardPurchase, Transaction, Wallet, SavingsGoal, UserBadge, AuditLog).
+    Strictly family-isolated and tailored by caller role (parent/admin vs child).
+    """
+    role_val = user.role.value if hasattr(user.role, "value") else str(user.role)
+    now = datetime.utcnow()
+    today_start = local_day_start_utc()
+    recent_cutoff = now - timedelta(days=7)
+    items: List[Dict[str, Any]] = []
+
+    if role_val in ("parent", "admin"):
+        children = (
+            db.query(User)
+            .filter(User.family_id == user.family_id, User.role == UserRole.child)
+            .all()
+        )
+        child_by_id = {c.id: c for c in children}
+        child_ids = list(child_by_id.keys())
+
+        wallets = db.query(Wallet).filter(Wallet.owner_id.in_(child_ids)).all() if child_ids else []
+        wallet_by_id = {w.id: w for w in wallets}
+        wallet_ids = list(wallet_by_id.keys())
+
+        # 1. Card status alerts & spending limit breaches
+        for w in wallets:
+            c = child_by_id.get(w.owner_id)
+            if not c:
+                continue
+            c_name = c.full_name or "Child"
+            card_st = w.card_status.value if hasattr(w.card_status, "value") else str(w.card_status or "active")
+            if card_st == "frozen":
+                items.append(_notif_item(
+                    item_id=f"card-frozen-{w.id}",
+                    notif_type="alert",
+                    severity="alert",
+                    title=f"{c_name}'s card is frozen",
+                    title_ar=f"بطاقة {c_name} مجمّدة",
+                    body="Unfreeze it from Family Cards when ready.",
+                    body_ar="يمكنك إلغاء تجميد البطاقة من إدارة بطاقات العائلة عند الجاهزية.",
+                    created_at=w.updated_date or w.created_date or now,
+                    route="cards",
+                ))
+            elif card_st == "deactivated":
+                items.append(_notif_item(
+                    item_id=f"card-deactivated-{w.id}",
+                    notif_type="alert",
+                    severity="alert",
+                    title=f"{c_name}'s card is deactivated",
+                    title_ar=f"تم إيقاف بطاقة {c_name}",
+                    body="Issue a new card from Family Cards to reactivate.",
+                    body_ar="أصدر بطاقة جديدة من إدارة بطاقات العائلة لإعادة التفعيل.",
+                    created_at=w.updated_date or w.created_date or now,
+                    route="cards",
+                ))
+
+            exceeded = []
+            if w.daily_limit is not None and _debit_spend_since(db, w.id, today_start) > float(w.daily_limit):
+                exceeded.append("daily")
+            if w.weekly_limit is not None and _debit_spend_since(db, w.id, now - timedelta(days=7)) > float(w.weekly_limit):
+                exceeded.append("weekly")
+            if w.monthly_limit is not None and _debit_spend_since(db, w.id, now - timedelta(days=30)) > float(w.monthly_limit):
+                exceeded.append("monthly")
+            if exceeded:
+                exceeded_ar = " و".join(_NOTIF_LIMIT_PERIOD_AR[p] for p in exceeded)
+                items.append(_notif_item(
+                    item_id=f"limit-exceeded-{w.id}",
+                    notif_type="alert",
+                    severity="warn",
+                    title=f"{c_name} exceeded a spending limit",
+                    title_ar=f"تجاوز {c_name} حد الصرف",
+                    body=f"Exceeded {', '.join(exceeded)} limit — review spending limits.",
+                    body_ar=f"تم تجاوز الحد {exceeded_ar} — يُنصح بمراجعة حدود الصرف.",
+                    created_at=now,
+                    route="limits",
+                ))
+
+        # 2. Pending card purchases awaiting approval
+        pending_purchases = (
+            db.query(CardPurchase)
+            .filter(CardPurchase.family_id == user.family_id, CardPurchase.status == PurchaseStatus.pending)
+            .order_by(CardPurchase.created_date.desc())
+            .limit(20)
+            .all()
+        )
+        for p in pending_purchases:
+            c = child_by_id.get(p.child_id)
+            c_name = (c.full_name if c else None) or "Child"
+            amt = float(p.amount or 0)
+            items.append(_notif_item(
+                item_id=f"purchase-pending-{p.id}",
+                notif_type="approval",
+                severity="warn",
+                title=f"{c_name} requested a card purchase",
+                title_ar=f"طلب شراء بالبطاقة من {c_name}",
+                body=f"{p.merchant} · {amt:.0f} EGP",
+                body_ar=f"{p.merchant} · {amt:.0f} ج.م",
+                created_at=p.created_date or now,
+                route="approvals",
+            ))
+
+        # 3. Submitted chores & reward redemptions awaiting review
+        submitted_missions = (
+            db.query(Mission)
+            .filter(Mission.family_id == user.family_id, Mission.status == MissionStatus.submitted)
+            .order_by(Mission.updated_date.desc())
+            .limit(20)
+            .all()
+        )
+        for m in submitted_missions:
+            c = child_by_id.get(m.assigned_to_id)
+            c_name = (c.full_name if c else None) or "Child"
+            rew = float(m.reward or 0)
+            if m.kind == MissionKind.redemption:
+                items.append(_notif_item(
+                    item_id=f"mission-submitted-{m.id}",
+                    notif_type="approval",
+                    severity="info",
+                    title=f"{c_name} requested a reward",
+                    title_ar=f"طلب مكافأة جديد من {c_name}",
+                    body=f"{m.title} · {rew:.0f} EGP",
+                    body_ar=f"{m.title} · {rew:.0f} ج.م",
+                    created_at=m.updated_date or m.created_date or now,
+                    route="approvals",
+                ))
+            else:
+                items.append(_notif_item(
+                    item_id=f"mission-submitted-{m.id}",
+                    notif_type="chore",
+                    severity="info",
+                    title=f"{c_name} submitted a chore for review",
+                    title_ar=f"أنهى {c_name} مهمة وبانتظار مراجعتك",
+                    body=f"{m.title} · {rew:.0f} EGP",
+                    body_ar=f"{m.title} · {rew:.0f} ج.م",
+                    created_at=m.updated_date or m.created_date or now,
+                    route="approvals",
+                ))
+
+        # 4. Savings goals milestones (reached or >= 90%)
+        if wallet_ids:
+            goals = db.query(SavingsGoal).filter(SavingsGoal.wallet_id.in_(wallet_ids)).all()
+            for g in goals:
+                w = wallet_by_id.get(g.wallet_id)
+                c = child_by_id.get(w.owner_id) if w else None
+                c_name = (c.full_name if c else None) or "Child"
+                cur = float(g.current or 0)
+                tgt = float(g.target or 0)
+                if tgt > 0 and cur >= tgt:
+                    items.append(_notif_item(
+                        item_id=f"goal-reached-{g.id}",
+                        notif_type="goal",
+                        severity="good",
+                        title=f"{c_name} reached a savings goal!",
+                        title_ar=f"حقق {c_name} هدف ادخار!",
+                        body=f"{g.name}: {cur:.0f}/{tgt:.0f} EGP",
+                        body_ar=f"{g.name}: {cur:.0f}/{tgt:.0f} ج.م",
+                        created_at=g.updated_date or g.created_date or now,
+                        route="goals",
+                    ))
+                elif tgt > 0 and (cur / tgt) >= 0.9:
+                    items.append(_notif_item(
+                        item_id=f"goal-near-{g.id}",
+                        notif_type="goal",
+                        severity="info",
+                        title=f"{c_name} is close to a savings goal!",
+                        title_ar=f"{c_name} قريب من تحقيق هدف ادخار!",
+                        body=f"{g.name}: {cur:.0f}/{tgt:.0f} EGP",
+                        body_ar=f"{g.name}: {cur:.0f}/{tgt:.0f} ج.م",
+                        created_at=g.updated_date or g.created_date or now,
+                        route="goals",
+                    ))
+
+        # 5. Recently unlocked badges by family children
+        if child_ids:
+            recent_badges = (
+                db.query(UserBadge)
+                .filter(UserBadge.user_id.in_(child_ids), UserBadge.unlocked_date >= recent_cutoff)
+                .order_by(UserBadge.unlocked_date.desc())
+                .limit(10)
+                .all()
+            )
+            for ub in recent_badges:
+                c = child_by_id.get(ub.user_id)
+                c_name = (c.full_name if c else None) or "Child"
+                bd = BADGE_BY_ID.get(ub.badge_id)
+                b_icon = bd["icon"] if bd else "🏅"
+                b_name = bd["name"] if bd else ub.badge_id
+                b_name_ar = (bd.get("name_ar") or b_name) if bd else ub.badge_id
+                items.append(_notif_item(
+                    item_id=f"badge-{ub.id}",
+                    notif_type="badge",
+                    severity="good",
+                    title=f"{c_name} unlocked {b_icon} {b_name}!",
+                    title_ar=f"حصل {c_name} على شارة {b_icon} {b_name_ar}!",
+                    body=bd["desc"] if bd else "New achievement unlocked.",
+                    body_ar=(bd.get("desc_ar") or "تم فتح إنجاز جديد.") if bd else "تم فتح إنجاز جديد.",
+                    created_at=ub.unlocked_date or now,
+                    route="dashboard",
+                ))
+
+        # 6. Recent family security alerts (sanitized, never exposing admin emails or secrets)
+        sec_rows = (
+            db.query(AuditLog)
+            .filter(
+                AuditLog.family_id == user.family_id,
+                AuditLog.action.in_(list(_SECURITY_ACTION_LABELS.keys())),
+                AuditLog.created_date >= recent_cutoff,
+            )
+            .order_by(AuditLog.created_date.desc())
+            .limit(5)
+            .all()
+        )
+        for sec in sec_rows:
+            en_desc, ar_desc = _SECURITY_ACTION_LABELS.get(
+                sec.action, ("Security event recorded", "تم تسجيل حدث أمني")
+            )
+            items.append(_notif_item(
+                item_id=f"sec-{sec.id}",
+                notif_type="security",
+                severity="warn",
+                title="Security alert",
+                title_ar="تنبيه أمني",
+                body=en_desc,
+                body_ar=ar_desc,
+                created_at=sec.created_date or now,
+                route="dashboard",
+            ))
+
+    else:
+        # Child view: strictly scoped to user.id AND user.family_id
+        wallet = db.query(Wallet).filter(Wallet.owner_id == user.id).first()
+
+        # 1. Card status alerts
+        if wallet:
+            card_st = wallet.card_status.value if hasattr(wallet.card_status, "value") else str(wallet.card_status or "active")
+            if card_st == "frozen":
+                items.append(_notif_item(
+                    item_id=f"card-frozen-{wallet.id}",
+                    notif_type="alert",
+                    severity="alert",
+                    title="Your card is frozen",
+                    title_ar="بطاقتك مجمّدة حالياً",
+                    body="Ask your parent to unfreeze your card.",
+                    body_ar="اطلب من والديك إلغاء تجميد بطاقتك.",
+                    created_at=wallet.updated_date or wallet.created_date or now,
+                    route="meeza",
+                ))
+            elif card_st == "deactivated":
+                items.append(_notif_item(
+                    item_id=f"card-deactivated-{wallet.id}",
+                    notif_type="alert",
+                    severity="alert",
+                    title="Your card is deactivated",
+                    title_ar="تم إيقاف بطاقتك",
+                    body="Ask your parent to issue a new card.",
+                    body_ar="اطلب من والديك إصدار بطاقة جديدة.",
+                    created_at=wallet.updated_date or wallet.created_date or now,
+                    route="meeza",
+                ))
+
+        # 2. Assigned chores & reviewed mission outcomes
+        child_missions = (
+            db.query(Mission)
+            .filter(Mission.family_id == user.family_id, Mission.assigned_to_id == user.id)
+            .order_by(Mission.updated_date.desc())
+            .limit(15)
+            .all()
+        )
+        for m in child_missions:
+            rew = float(m.reward or 0)
+            if m.status == MissionStatus.pending and m.kind == MissionKind.chore:
+                items.append(_notif_item(
+                    item_id=f"chore-pending-{m.id}",
+                    notif_type="chore",
+                    severity="info",
+                    title="New chore assigned!",
+                    title_ar="مهمة جديدة بانتظارك!",
+                    body=f"{m.title} · +{rew:.0f} EGP",
+                    body_ar=f"{m.title} · +{rew:.0f} ج.م",
+                    created_at=m.created_date or now,
+                    route="missions",
+                ))
+            elif m.status == MissionStatus.approved:
+                if m.kind == MissionKind.redemption:
+                    t_en, t_ar = "Reward request approved!", "تمت الموافقة على طلب مكافأتك!"
+                else:
+                    t_en, t_ar = "Chore approved & paid!", "تمت الموافقة على مهمتك وصرف المكافأة!"
+                items.append(_notif_item(
+                    item_id=f"mission-approved-{m.id}",
+                    notif_type="chore",
+                    severity="good",
+                    title=t_en,
+                    title_ar=t_ar,
+                    body=f"{m.title} · {rew:.0f} EGP",
+                    body_ar=f"{m.title} · {rew:.0f} ج.م",
+                    created_at=m.reviewed_date or m.updated_date or now,
+                    route="missions",
+                ))
+            elif m.status == MissionStatus.rejected:
+                items.append(_notif_item(
+                    item_id=f"mission-rejected-{m.id}",
+                    notif_type="chore",
+                    severity="warn",
+                    title="Mission request was rejected",
+                    title_ar="تم رفض طلب المهمة",
+                    body=m.title,
+                    body_ar=m.title,
+                    created_at=m.reviewed_date or m.updated_date or now,
+                    route="missions",
+                ))
+
+        # 3. Recent allowances received
+        if wallet:
+            allowances = (
+                db.query(Transaction)
+                .filter(
+                    Transaction.wallet_id == wallet.id,
+                    Transaction.family_id == user.family_id,
+                    Transaction.type == TransactionType.allowance,
+                )
+                .order_by(Transaction.created_date.desc())
+                .limit(10)
+                .all()
+            )
+            for t in allowances:
+                amt = float(t.amount or 0)
+                items.append(_notif_item(
+                    item_id=f"allowance-{t.id}",
+                    notif_type="allowance",
+                    severity="good",
+                    title="Allowance received!",
+                    title_ar="وصل مصروفك الجديد!",
+                    body=f"+{amt:.0f} EGP · {t.description}",
+                    body_ar=f"+{amt:.0f} ج.م · {t.description}",
+                    created_at=t.created_date or now,
+                    route="wallet",
+                ))
+
+        # 4. Card purchases pending approval or declined
+        child_purchases = (
+            db.query(CardPurchase)
+            .filter(
+                CardPurchase.family_id == user.family_id,
+                CardPurchase.child_id == user.id,
+                CardPurchase.status.in_([PurchaseStatus.pending, PurchaseStatus.rejected]),
+            )
+            .order_by(CardPurchase.created_date.desc())
+            .limit(10)
+            .all()
+        )
+        for p in child_purchases:
+            amt = float(p.amount or 0)
+            if p.status == PurchaseStatus.pending:
+                items.append(_notif_item(
+                    item_id=f"purchase-pending-{p.id}",
+                    notif_type="approval",
+                    severity="info",
+                    title="Purchase awaiting parent approval",
+                    title_ar="عملية شراء بانتظار موافقة والديك",
+                    body=f"{p.merchant} · {amt:.0f} EGP",
+                    body_ar=f"{p.merchant} · {amt:.0f} ج.م",
+                    created_at=p.created_date or now,
+                    route="meeza",
+                ))
+            else:
+                items.append(_notif_item(
+                    item_id=f"purchase-rejected-{p.id}",
+                    notif_type="alert",
+                    severity="warn",
+                    title="Card purchase declined",
+                    title_ar="تم رفض عملية الشراء بالبطاقة",
+                    body=f"{p.merchant} · {amt:.0f} EGP",
+                    body_ar=f"{p.merchant} · {amt:.0f} ج.م",
+                    created_at=p.reviewed_date or p.created_date or now,
+                    route="meeza",
+                ))
+
+        # 5. Child's savings goals milestones
+        if wallet:
+            goals = db.query(SavingsGoal).filter(SavingsGoal.wallet_id == wallet.id).all()
+            for g in goals:
+                cur = float(g.current or 0)
+                tgt = float(g.target or 0)
+                if tgt > 0 and cur >= tgt:
+                    items.append(_notif_item(
+                        item_id=f"goal-reached-{g.id}",
+                        notif_type="goal",
+                        severity="good",
+                        title="Savings goal reached! 🎉",
+                        title_ar="مبروك! حققت هدف ادخارك! 🎉",
+                        body=f"{g.name}: {cur:.0f}/{tgt:.0f} EGP",
+                        body_ar=f"{g.name}: {cur:.0f}/{tgt:.0f} ج.م",
+                        created_at=g.updated_date or g.created_date or now,
+                        route="goals",
+                    ))
+                elif tgt > 0 and (cur / tgt) >= 0.85:
+                    items.append(_notif_item(
+                        item_id=f"goal-near-{g.id}",
+                        notif_type="goal",
+                        severity="info",
+                        title="Almost at your savings goal!",
+                        title_ar="أوشكت على تحقيق هدف ادخارك!",
+                        body=f"{g.name}: {cur:.0f}/{tgt:.0f} EGP",
+                        body_ar=f"{g.name}: {cur:.0f}/{tgt:.0f} ج.م",
+                        created_at=g.updated_date or g.created_date or now,
+                        route="goals",
+                    ))
+
+        # 6. Unlocked badges
+        child_badges = (
+            db.query(UserBadge)
+            .filter(UserBadge.user_id == user.id)
+            .order_by(UserBadge.unlocked_date.desc())
+            .limit(10)
+            .all()
+        )
+        for ub in child_badges:
+            bd = BADGE_BY_ID.get(ub.badge_id)
+            b_icon = bd["icon"] if bd else "🏅"
+            b_name = bd["name"] if bd else ub.badge_id
+            b_name_ar = (bd.get("name_ar") or b_name) if bd else ub.badge_id
+            items.append(_notif_item(
+                item_id=f"badge-{ub.id}",
+                notif_type="badge",
+                severity="good",
+                title=f"Badge unlocked: {b_icon} {b_name}",
+                title_ar=f"فتحت شارة جديدة: {b_icon} {b_name_ar}",
+                body=bd["desc"] if bd else "Great achievement!",
+                body_ar=(bd.get("desc_ar") or "إنجاز رائع!") if bd else "إنجاز رائع!",
+                created_at=ub.unlocked_date or now,
+                route="profile",
+            ))
+
+    items.sort(key=lambda x: x["_sort_ts"], reverse=True)
+    trimmed = items[:limit]
+    for it in trimmed:
+        it.pop("_sort_ts", None)
+
+    return {
+        "items": trimmed,
+        "unread_count": len(trimmed),
+    }
+
+
+@router.post("/notifications/device-token")
+def register_device_token(
+    request: Request,
+    payload: DeviceTokenRegisterRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Register a push-notification device token for an authenticated user (parent, child, or admin).
+    Records a non-sensitive registration event in AuditLog without EVER storing or logging the raw token.
+    """
+    role_val = user.role.value if hasattr(user.role, "value") else str(user.role)
+    token_fingerprint = hashlib.sha256(payload.token.encode("utf-8")).hexdigest()[:12]
+    clean_device_name = payload.device_name.strip() if payload.device_name else None
+
+    log_action(
+        db,
+        request=request,
+        action="device_token_registered",
+        actor_id=user.id,
+        actor_role=role_val,
+        family_id=user.family_id,
+        target_type="device",
+        target_id=token_fingerprint,
+        detail={
+            "platform": payload.platform,
+            "device_name": clean_device_name,
+            "token_fingerprint": token_fingerprint,
+        },
+    )
+    db.commit()
+    return {"status": "registered", "platform": payload.platform}
