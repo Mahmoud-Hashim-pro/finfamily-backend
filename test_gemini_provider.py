@@ -118,7 +118,7 @@ def test_gemini_provider_handles_429_and_timeout():
     assert res_to["provider"] == "gemini"
 
 
-def test_gemini_provider_falls_back_on_404_and_disables_thinking_for_25():
+def test_gemini_provider_falls_back_through_active_models_without_thinking_budget():
     seen_models = []
     seen_thinking = []
 
@@ -126,7 +126,7 @@ def test_gemini_provider_falls_back_on_404_and_disables_thinking_for_25():
         seen_models.append(str(request.url))
         body = json.loads(request.content.decode("utf-8"))
         seen_thinking.append(body.get("generationConfig", {}).get("thinkingConfig"))
-        if "gemini-2.5-flash" in str(request.url):
+        if "gemini-3.5-flash-lite" in str(request.url):
             return httpx.Response(404, json={"error": {"message": "Model not found"}})
         return httpx.Response(
             200,
@@ -139,15 +139,93 @@ def test_gemini_provider_falls_back_on_404_and_disables_thinking_for_25():
         )
 
     mock_http = httpx.Client(transport=httpx.MockTransport(handler))
-    res = GeminiProvider(api_key="k", http_client=mock_http, model="gemini-2.5-flash").generate_completion(
+    prov = GeminiProvider(api_key="k", http_client=mock_http)
+    assert prov.model == "gemini-3.5-flash-lite"
+    res = prov.generate_completion(
         messages=[{"role": "user", "content": "مرحبا"}], mode="parent"
     )
     assert res["status"] == "success"
     assert len(seen_models) == 2
-    assert "gemini-2.5-flash" in seen_models[0]
-    assert "gemini-2.0-flash" in seen_models[1]
-    assert seen_thinking[0] == {"thinkingBudget": 0}
+    assert "gemini-3.5-flash-lite" in seen_models[0]
+    assert "gemini-3.8-flash" in seen_models[1]
+    assert seen_thinking[0] is None
     assert seen_thinking[1] is None
+
+
+def test_gemini_provider_merges_consecutive_same_role_messages():
+    payload = GeminiProvider._build_payload(
+        [
+            {"role": "system", "content": "System prompt"},
+            {"role": "user", "content": "msg 1"},
+            {"role": "user", "content": "msg 2"},
+            {"role": "assistant", "content": "reply 1"},
+            {"role": "assistant", "content": "reply 2"},
+            {"role": "user", "content": "msg 3"},
+        ]
+    )
+    assert [c["role"] for c in payload["contents"]] == ["user", "model", "user"]
+    assert len(payload["contents"][0]["parts"]) == 2
+    assert len(payload["contents"][1]["parts"]) == 2
+
+
+def test_gemini_provider_discovers_live_models_when_static_list_404s():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, str(request.url)))
+        if request.method == "GET" and str(request.url).endswith("/v1beta/models"):
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            "name": "models/gemini-4-hydrogen",
+                            "supportedGenerationMethods": ["generateContent"],
+                        }
+                    ]
+                },
+            )
+        if "gemini-4-hydrogen" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {"content": {"parts": [{"text": "تم التفعيل بنجاح من الموديل الحي!"}]}, "finishReason": "STOP"}
+                    ],
+                    "usageMetadata": {"promptTokenCount": 8, "candidatesTokenCount": 9},
+                },
+            )
+        return httpx.Response(404, json={"error": {"message": "Model retired"}})
+
+    mock_http = httpx.Client(transport=httpx.MockTransport(handler))
+    res = GeminiProvider(api_key="k", http_client=mock_http).generate_completion(
+        messages=[{"role": "user", "content": "مرحبا"}], mode="parent"
+    )
+    assert res["status"] == "success"
+    assert "الموديل الحي" in res["reply"]
+    assert any(m == "GET" and u.endswith("/v1beta/models") for m, u in calls)
+
+
+def test_get_provider_accepts_google_api_key_alias_and_status_endpoint(monkeypatch):
+    from fastapi.testclient import TestClient
+    from main import app
+
+    set_provider(None)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("GOOGLE_API_KEY", "alias-gem-key-999")
+    monkeypatch.delenv("AI_PROVIDER", raising=False)
+
+    prov = get_provider()
+    assert isinstance(prov, GeminiProvider)
+    assert prov.api_key == "alias-gem-key-999"
+
+    client = TestClient(app)
+    resp = client.get("/api/ai/coach/status")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["provider"] == "gemini"
+    assert data["configured"] is True
+    assert data["model"] == "gemini-3.5-flash-lite"
 
 
 def test_gemini_provider_maps_api_key_invalid_to_not_configured():

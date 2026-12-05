@@ -56,6 +56,32 @@ async def validate_ai_request_body_size(request: Request) -> bytes:
 functions_router = APIRouter(tags=["AI Coach & Backend Functions"])
 
 
+@functions_router.get("/api/ai/coach/status")
+@functions_router.get("/ai/coach/status")
+def get_ai_coach_status():
+    """Passive non-secret diagnostic showing active AI provider configuration."""
+    provider = ai_coach.get_provider()
+    provider_cls = type(provider).__name__
+    if provider_cls == "GeminiProvider":
+        provider_name = "gemini"
+        configured = bool(getattr(provider, "api_key", None))
+        model_name = getattr(provider, "model", None)
+    elif provider_cls == "OpenAIProvider":
+        provider_name = "openai"
+        configured = getattr(provider, "client", None) is not None
+        model_name = getattr(provider, "model", None)
+    else:
+        provider_name = "mock"
+        configured = True
+        model_name = "mock"
+    return {
+        "ai_enabled": is_ai_enabled(),
+        "provider": provider_name,
+        "configured": configured,
+        "model": model_name,
+    }
+
+
 @functions_router.post("/api/ai/coach/chat", dependencies=[Depends(validate_ai_request_body_size)])
 @functions_router.post("/api/ai-coach/chat", dependencies=[Depends(validate_ai_request_body_size)])
 @functions_router.post("/api/functions/aiCoach", dependencies=[Depends(validate_ai_request_body_size)])

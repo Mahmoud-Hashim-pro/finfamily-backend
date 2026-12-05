@@ -12,6 +12,7 @@ from abc import ABC, abstractmethod
 import logging
 import os
 import threading
+import time
 from typing import List, Dict, Any, Optional, Callable
 import httpx
 from openai import (
@@ -202,12 +203,17 @@ class OpenAIProvider(AIProvider):
 class GeminiProvider(AIProvider):
     """
     Google Gemini REST API provider (generativelanguage.googleapis.com) implementing strict
-    timeouts, concurrency limits, model fallback (2.5-flash -> 2.0-flash -> 2.0-flash-lite),
-    thinkingBudget=0 for fast non-truncated responses on 2.5-flash, and header-based auth.
+    wall-clock deadlines, concurrency limits, active model fallback (3.5-flash-lite -> 3.8-flash
+    -> 3.6-flash -> 2.5-flash), dynamic /v1beta/models auto-discovery, and header-based auth.
     """
 
-    DEFAULT_MODEL = "gemini-2.5-flash"
-    FALLBACK_MODELS = ("gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.0-flash-lite")
+    DEFAULT_MODEL = "gemini-3.5-flash-lite"
+    FALLBACK_MODELS = (
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-2.5-flash",
+    )
 
     def __init__(
         self,
@@ -217,6 +223,7 @@ class GeminiProvider(AIProvider):
         semaphore_wait_seconds: float = AI_SEMAPHORE_WAIT_SECONDS,
         concurrency_limit: int = AI_CONCURRENCY_LIMIT,
         model: Optional[str] = None,
+        total_budget_seconds: float = 10.5,
     ):
         cleaned_key = (api_key or "").strip().strip('"').strip("'")
         self.api_key = cleaned_key or None
@@ -226,9 +233,16 @@ class GeminiProvider(AIProvider):
         self.semaphore = threading.BoundedSemaphore(concurrency_limit)
         env_model = os.getenv("GEMINI_MODEL", "").strip()
         self.model = (model or env_model or self.DEFAULT_MODEL).strip()
+        self.total_budget_seconds = max(float(total_budget_seconds), 2.0)
 
     @staticmethod
-    def _build_payload(messages: List[Dict[str, str]], model_name: str = DEFAULT_MODEL, disable_thinking: bool = True) -> Dict[str, Any]:
+    def _build_payload(
+        messages: List[Dict[str, str]],
+        model_name: str = DEFAULT_MODEL,
+        disable_thinking: bool = True,
+    ) -> Dict[str, Any]:
+        """Convert OpenAI-style messages into Gemini v1beta generateContent payload."""
+        del model_name, disable_thinking  # Current 3.x/4.x models manage thinking natively without deprecated thinkingBudget
         system_parts: List[str] = []
         contents: List[Dict[str, Any]] = []
         for msg in messages:
@@ -240,17 +254,19 @@ class GeminiProvider(AIProvider):
                 system_parts.append(content)
             else:
                 gemini_role = "model" if role == "assistant" else "user"
-                contents.append({"role": gemini_role, "parts": [{"text": content}]})
+                # Merge consecutive same-role entries so Gemini strict alternation never rejects history
+                if contents and contents[-1]["role"] == gemini_role:
+                    contents[-1]["parts"].append({"text": content})
+                else:
+                    contents.append({"role": gemini_role, "parts": [{"text": content}]})
 
         if not contents:
             contents = [{"role": "user", "parts": [{"text": "مرحباً"}]}]
 
         gen_cfg: Dict[str, Any] = {
             "temperature": 0.7,
-            "maxOutputTokens": 900,
+            "maxOutputTokens": 1200,
         }
-        if disable_thinking and "2.5" in model_name:
-            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
 
         payload: Dict[str, Any] = {
             "contents": contents,
@@ -264,7 +280,6 @@ class GeminiProvider(AIProvider):
 
     def _candidate_models(self) -> List[str]:
         env_model = os.getenv("GEMINI_MODEL", "").strip()
-        # Allow runtime model override if caller used default
         primary = env_model or self.model
         ordered = [primary]
         for m in self.FALLBACK_MODELS:
@@ -272,12 +287,56 @@ class GeminiProvider(AIProvider):
                 ordered.append(m)
         return ordered
 
+    def _discover_live_models(self, already_tried: set[str], remaining_seconds: float) -> List[str]:
+        """Query /v1beta/models as a last-resort self-healing fallback if static models 404/400."""
+        if not self.api_key or remaining_seconds < 2.5:
+            return []
+        try:
+            list_timeout = httpx.Timeout(min(3.0, remaining_seconds * 0.4), connect=1.5)
+            resp = self.http_client.get(
+                "https://generativelanguage.googleapis.com/v1beta/models",
+                headers={"x-goog-api-key": self.api_key},
+                timeout=list_timeout,
+            )
+            if resp.status_code != 200 or not resp.content:
+                return []
+            models_data = (resp.json() or {}).get("models") or []
+            discovered: List[str] = []
+            for entry in models_data:
+                if not isinstance(entry, dict):
+                    continue
+                methods = entry.get("supportedGenerationMethods") or []
+                if "generateContent" not in methods:
+                    continue
+                raw_name = str(entry.get("name") or "")
+                short_name = raw_name.split("/")[-1].strip()
+                if not short_name or short_name in already_tried:
+                    continue
+                lower = short_name.lower()
+                if "embedding" in lower or "imagen" in lower or "veo" in lower or "decision" in lower or "gemini-2.0" in lower:
+                    continue
+                if "gemini" in lower:
+                    discovered.append(short_name)
+
+            # Prefer fast flash/lite variants first
+            discovered.sort(
+                key=lambda n: (
+                    0 if "flash-lite" in n else (1 if "flash" in n else (2 if "hydrogen" in n or "argon" in n else 3)),
+                    n,
+                )
+            )
+            return discovered[:2]
+        except Exception as e:
+            logger.warning("Gemini live model discovery skipped: %s", type(e).__name__)
+            return []
+
     def generate_completion(
         self,
         messages: List[Dict[str, str]],
         mode: str,
         child_name: str = "the child",
     ) -> Dict[str, Any]:
+        del child_name
         if not self.api_key:
             logger.info("Gemini API key is not configured; returning fallback")
             return {
@@ -296,10 +355,32 @@ class GeminiProvider(AIProvider):
             }
 
         try:
-            models_to_try = self._candidate_models()
+            deadline = time.monotonic() + self.total_budget_seconds
+            models_to_try = list(self._candidate_models())
+            tried_models: set[str] = set()
+            discovery_attempted = False
+            saw_not_found_or_bad_request = False
             last_error_status = "error"
+            last_fallback_reason = "general_error"
 
-            for idx, model_name in enumerate(models_to_try):
+            idx = 0
+            while idx < len(models_to_try):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.6:
+                    last_error_status = "timeout"
+                    last_fallback_reason = "timeout"
+                    break
+
+                model_name = models_to_try[idx]
+                idx += 1
+                if model_name in tried_models:
+                    continue
+                tried_models.add(model_name)
+
+                per_call_timeout = httpx.Timeout(
+                    min(float(getattr(self.timeout, "read", None) or 8.0), max(remaining, 1.0)),
+                    connect=min(float(getattr(self.timeout, "connect", None) or 2.0), max(remaining, 0.8)),
+                )
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
                 resp = self.http_client.post(
                     url,
@@ -307,8 +388,8 @@ class GeminiProvider(AIProvider):
                         "x-goog-api-key": self.api_key,
                         "Content-Type": "application/json",
                     },
-                    json=self._build_payload(messages, model_name=model_name, disable_thinking=True),
-                    timeout=self.timeout,
+                    json=self._build_payload(messages, model_name=model_name),
+                    timeout=per_call_timeout,
                 )
 
                 if resp.status_code in (401, 403):
@@ -320,9 +401,9 @@ class GeminiProvider(AIProvider):
                     }
                 if resp.status_code == 429:
                     logger.warning("Gemini rate limit / quota hit on %s (HTTP 429)", model_name)
-                    # Try fallback model on per-model quota if available, else return rate_limited
-                    if idx + 1 < len(models_to_try):
-                        last_error_status = "rate_limited"
+                    last_error_status = "rate_limited"
+                    last_fallback_reason = "rate_limited"
+                    if idx < len(models_to_try):
                         continue
                     return {
                         "reply": get_arabic_fallback("rate_limited", mode=mode),
@@ -350,8 +431,16 @@ class GeminiProvider(AIProvider):
                         model_name,
                         err_msg[:180],
                     )
-                    if resp.status_code in (400, 404, 503) and idx + 1 < len(models_to_try):
-                        continue
+                    if resp.status_code in (400, 404):
+                        saw_not_found_or_bad_request = True
+                    if resp.status_code in (400, 404, 500, 502, 503, 504):
+                        if idx == len(models_to_try) and not discovery_attempted and saw_not_found_or_bad_request:
+                            discovery_attempted = True
+                            models_to_try.extend(
+                                self._discover_live_models(tried_models, deadline - time.monotonic())
+                            )
+                        if idx < len(models_to_try):
+                            continue
                     return {
                         "reply": get_arabic_fallback("general_error", mode=mode),
                         "status": "error",
@@ -375,7 +464,7 @@ class GeminiProvider(AIProvider):
                             "tokens_out": tokens_out,
                         }
                     logger.error("Gemini returned empty candidates on %s", model_name)
-                    if idx + 1 < len(models_to_try):
+                    if idx < len(models_to_try):
                         continue
                     return {
                         "reply": get_arabic_fallback("general_error", mode=mode),
@@ -402,7 +491,7 @@ class GeminiProvider(AIProvider):
                             "tokens_out": tokens_out,
                         }
                     logger.error("Gemini returned empty text (model=%s, finishReason=%s)", model_name, finish_reason)
-                    if idx + 1 < len(models_to_try):
+                    if idx < len(models_to_try):
                         continue
                     return {
                         "reply": get_arabic_fallback("general_error", mode=mode),
@@ -428,7 +517,7 @@ class GeminiProvider(AIProvider):
                 }
 
             return {
-                "reply": get_arabic_fallback(last_error_status, mode=mode),
+                "reply": get_arabic_fallback(last_fallback_reason, mode=mode),
                 "status": last_error_status,
                 "provider": "gemini",
             }
