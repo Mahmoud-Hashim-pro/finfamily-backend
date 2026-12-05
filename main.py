@@ -439,7 +439,7 @@ def read_root():
         "status": status_str,
         "service": "FinFamily API",
         "docs": None if is_prod else "/docs",
-        "version": os.getenv("APP_VERSION", "1.2.0")
+        "version": os.getenv("APP_VERSION", "1.3.0")
     }
     return JSONResponse(
         status_code=200 if is_live else 503,
@@ -479,6 +479,7 @@ RELEASE_APK_SHA256 = {
     "1.1.8": "1cd5f2fc7302137a5264021cc4b4f11242e422f9ffcfabc1f78136b34d3b9bb4",
     "1.1.9": "c74a9524b31d2e9f1d6beb0399cdcc7392ba62e387a578a9437a953e08921a55",
     "1.2.0": "c552884c3642264fed80f2eb2b0c614e6c08722e86f9f06c849b41c744cca7f3",
+    "1.3.0": "5290b58c949a98277cac1f7aedb8dbc8d80d7ec7aedb9e1328c98bc97fdafad1",
 }
 
 
@@ -486,9 +487,9 @@ RELEASE_APK_SHA256 = {
 @app.get("/api/app/version")
 @app.get("/app/version")
 def get_app_version():
-    # FF-05 & FF-31: Default version matching current production release (1.2.0 build 18)
-    version = os.getenv("APP_VERSION", "1.2.0")
-    build_num = int(os.getenv("APP_BUILD_NUMBER", "18"))
+    # FF-05 & FF-31: Default version matching current production release (1.3.0 build 19)
+    version = os.getenv("APP_VERSION", "1.3.0")
+    build_num = int(os.getenv("APP_BUILD_NUMBER", "19"))
     min_version = os.getenv("MIN_SUPPORTED_VERSION", "1.0.0")
     download_url = os.getenv(
         "APP_DOWNLOAD_URL",
