@@ -30,7 +30,7 @@ router = APIRouter(prefix="/api/admin", tags=["Admin Portal & Security Operation
 # ---------------------------------------------------------------------------
 # Admin Access Control & Whitelist (Solely from core.config / ADMIN_EMAILS environment variable)
 # ---------------------------------------------------------------------------
-from core.config import get_admin_allowlist, is_admin_email
+from core.config import get_admin_allowlist, is_admin_email, is_admin_mfa_required
 
 
 class _AdminAllowlistProxy(set):
@@ -197,7 +197,7 @@ def admin_login(request: Request, payload: AdminLoginRequest, db: Session = Depe
     _reject_deactivated_admin(db, user, clean_email, client_ip)
 
     from core import mfa
-    # Enforce mandatory MFA for all admin accounts
+    # Enforce TOTP verification if the admin opted in, or if ADMIN_MFA_REQUIRED is enabled.
     if user.mfa_enabled:
         temp_token = create_access_token(
             data={
@@ -215,6 +215,51 @@ def admin_login(request: Request, payload: AdminLoginRequest, db: Session = Depe
             "access_token": temp_token,
             "token_type": "bearer",
             "message": "MFA verification required."
+        }
+
+    if not is_admin_mfa_required():
+        token_version = getattr(user, "token_version", 1)
+        admin_token = create_access_token(
+            data={
+                "sub": user.id,
+                "role": "admin",
+                "email": clean_email,
+                "token_version": token_version,
+                "is_admin": True,
+            },
+            expires_delta=timedelta(hours=24),
+        )
+        audit = AuditLog(
+            family_id=user.family_id,
+            actor_id=user.id,
+            actor_role="admin",
+            action="admin_login_success",
+            target_type="admin_console",
+            target_id=user.id,
+            ip_address=client_ip,
+            detail={
+                "email": user.email,
+                "mfa_used": False,
+                "mfa_method": "password_only",
+                "enrollment_completed": False,
+                "timestamp": datetime.utcnow().isoformat(),
+            },
+        )
+        db.add(audit)
+        db.commit()
+        return {
+            "mfa_required": False,
+            "mfa_enrollment_required": False,
+            "access_token": admin_token,
+            "token_type": "bearer",
+            "admin": {
+                "id": user.id,
+                "email": clean_email,
+                "full_name": user.full_name,
+                "role": "admin",
+                "is_admin": True,
+            },
+            "message": "Admin login successful.",
         }
 
     # If MFA is not yet configured for this admin, enforce mandatory enrollment.

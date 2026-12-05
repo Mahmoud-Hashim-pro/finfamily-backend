@@ -202,10 +202,12 @@ class OpenAIProvider(AIProvider):
 class GeminiProvider(AIProvider):
     """
     Google Gemini REST API provider (generativelanguage.googleapis.com) implementing strict
-    timeouts, concurrency limits, structured error handling, and header-based auth (x-goog-api-key).
+    timeouts, concurrency limits, model fallback (2.5-flash -> 2.0-flash -> 2.0-flash-lite),
+    thinkingBudget=0 for fast non-truncated responses on 2.5-flash, and header-based auth.
     """
 
     DEFAULT_MODEL = "gemini-2.5-flash"
+    FALLBACK_MODELS = ("gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.0-flash-lite")
 
     def __init__(
         self,
@@ -216,7 +218,8 @@ class GeminiProvider(AIProvider):
         concurrency_limit: int = AI_CONCURRENCY_LIMIT,
         model: Optional[str] = None,
     ):
-        self.api_key = api_key.strip() if api_key else None
+        cleaned_key = (api_key or "").strip().strip('"').strip("'")
+        self.api_key = cleaned_key or None
         self.http_client = http_client or httpx.Client(timeout=timeout)
         self.timeout = timeout
         self.semaphore_wait_seconds = semaphore_wait_seconds
@@ -225,7 +228,7 @@ class GeminiProvider(AIProvider):
         self.model = (model or env_model or self.DEFAULT_MODEL).strip()
 
     @staticmethod
-    def _build_payload(messages: List[Dict[str, str]]) -> Dict[str, Any]:
+    def _build_payload(messages: List[Dict[str, str]], model_name: str = DEFAULT_MODEL, disable_thinking: bool = True) -> Dict[str, Any]:
         system_parts: List[str] = []
         contents: List[Dict[str, Any]] = []
         for msg in messages:
@@ -242,18 +245,32 @@ class GeminiProvider(AIProvider):
         if not contents:
             contents = [{"role": "user", "parts": [{"text": "مرحباً"}]}]
 
+        gen_cfg: Dict[str, Any] = {
+            "temperature": 0.7,
+            "maxOutputTokens": 900,
+        }
+        if disable_thinking and "2.5" in model_name:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+
         payload: Dict[str, Any] = {
             "contents": contents,
-            "generationConfig": {
-                "temperature": 0.7,
-                "maxOutputTokens": 600,
-            },
+            "generationConfig": gen_cfg,
         }
         if system_parts:
             payload["systemInstruction"] = {
                 "parts": [{"text": "\n\n".join(system_parts)}]
             }
         return payload
+
+    def _candidate_models(self) -> List[str]:
+        env_model = os.getenv("GEMINI_MODEL", "").strip()
+        # Allow runtime model override if caller used default
+        primary = env_model or self.model
+        ordered = [primary]
+        for m in self.FALLBACK_MODELS:
+            if m not in ordered:
+                ordered.append(m)
+        return ordered
 
     def generate_completion(
         self,
@@ -279,48 +296,121 @@ class GeminiProvider(AIProvider):
             }
 
         try:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
-            resp = self.http_client.post(
-                url,
-                headers={
-                    "x-goog-api-key": self.api_key,
-                    "Content-Type": "application/json",
-                },
-                json=self._build_payload(messages),
-                timeout=self.timeout,
-            )
+            models_to_try = self._candidate_models()
+            last_error_status = "error"
 
-            if resp.status_code in (401, 403):
-                logger.error("Gemini authentication error (HTTP %s)", resp.status_code)
-                return {
-                    "reply": get_arabic_fallback("auth_error", mode=mode),
-                    "status": "provider_not_configured",
-                    "provider": "gemini",
-                }
-            if resp.status_code == 429:
-                logger.warning("Gemini rate limit / quota hit (HTTP 429)")
-                return {
-                    "reply": get_arabic_fallback("rate_limited", mode=mode),
-                    "status": "rate_limited",
-                    "provider": "gemini",
-                }
-            if resp.status_code >= 400:
-                logger.error("Gemini API returned HTTP %s", resp.status_code)
-                return {
-                    "reply": get_arabic_fallback("general_error", mode=mode),
-                    "status": "error",
-                    "provider": "gemini",
-                }
+            for idx, model_name in enumerate(models_to_try):
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+                resp = self.http_client.post(
+                    url,
+                    headers={
+                        "x-goog-api-key": self.api_key,
+                        "Content-Type": "application/json",
+                    },
+                    json=self._build_payload(messages, model_name=model_name, disable_thinking=True),
+                    timeout=self.timeout,
+                )
 
-            data = resp.json() if resp.content else {}
-            usage = data.get("usageMetadata") or {}
-            tokens_in = int(usage.get("promptTokenCount") or 0)
-            tokens_out = int(usage.get("candidatesTokenCount") or 0)
+                if resp.status_code in (401, 403):
+                    logger.error("Gemini authentication error (HTTP %s)", resp.status_code)
+                    return {
+                        "reply": get_arabic_fallback("auth_error", mode=mode),
+                        "status": "provider_not_configured",
+                        "provider": "gemini",
+                    }
+                if resp.status_code == 429:
+                    logger.warning("Gemini rate limit / quota hit on %s (HTTP 429)", model_name)
+                    # Try fallback model on per-model quota if available, else return rate_limited
+                    if idx + 1 < len(models_to_try):
+                        last_error_status = "rate_limited"
+                        continue
+                    return {
+                        "reply": get_arabic_fallback("rate_limited", mode=mode),
+                        "status": "rate_limited",
+                        "provider": "gemini",
+                    }
+                if resp.status_code >= 400:
+                    err_msg = ""
+                    try:
+                        err_body = resp.json() if resp.content else {}
+                        err_msg = str((err_body.get("error") or {}).get("message") or "")
+                    except Exception:
+                        err_msg = ""
+                    lower_err = err_msg.lower()
+                    if "api key not valid" in lower_err or "api_key_invalid" in lower_err:
+                        logger.error("Gemini API key invalid (HTTP %s): %s", resp.status_code, err_msg[:180])
+                        return {
+                            "reply": get_arabic_fallback("auth_error", mode=mode),
+                            "status": "provider_not_configured",
+                            "provider": "gemini",
+                        }
+                    logger.error(
+                        "Gemini API HTTP %s on model %s: %s",
+                        resp.status_code,
+                        model_name,
+                        err_msg[:180],
+                    )
+                    if resp.status_code in (400, 404, 503) and idx + 1 < len(models_to_try):
+                        continue
+                    return {
+                        "reply": get_arabic_fallback("general_error", mode=mode),
+                        "status": "error",
+                        "provider": "gemini",
+                    }
 
-            candidates = data.get("candidates") or []
-            if not candidates:
-                block_reason = (data.get("promptFeedback") or {}).get("blockReason")
-                if block_reason:
+                data = resp.json() if resp.content else {}
+                usage = data.get("usageMetadata") or {}
+                tokens_in = int(usage.get("promptTokenCount") or 0)
+                tokens_out = int(usage.get("candidatesTokenCount") or 0)
+
+                candidates = data.get("candidates") or []
+                if not candidates:
+                    block_reason = (data.get("promptFeedback") or {}).get("blockReason")
+                    if block_reason:
+                        return {
+                            "reply": get_arabic_fallback("safety_guardrail", mode=mode),
+                            "status": "fallback",
+                            "provider": "gemini",
+                            "tokens_in": tokens_in,
+                            "tokens_out": tokens_out,
+                        }
+                    logger.error("Gemini returned empty candidates on %s", model_name)
+                    if idx + 1 < len(models_to_try):
+                        continue
+                    return {
+                        "reply": get_arabic_fallback("general_error", mode=mode),
+                        "status": "error",
+                        "provider": "gemini",
+                    }
+
+                first = candidates[0] or {}
+                parts = ((first.get("content") or {}).get("parts")) or []
+                raw_reply = "".join(
+                    str(p.get("text") or "")
+                    for p in parts
+                    if isinstance(p, dict) and not p.get("thought")
+                ).strip()
+
+                if not raw_reply:
+                    finish_reason = str(first.get("finishReason") or "").upper()
+                    if finish_reason == "SAFETY":
+                        return {
+                            "reply": get_arabic_fallback("safety_guardrail", mode=mode),
+                            "status": "fallback",
+                            "provider": "gemini",
+                            "tokens_in": tokens_in,
+                            "tokens_out": tokens_out,
+                        }
+                    logger.error("Gemini returned empty text (model=%s, finishReason=%s)", model_name, finish_reason)
+                    if idx + 1 < len(models_to_try):
+                        continue
+                    return {
+                        "reply": get_arabic_fallback("general_error", mode=mode),
+                        "status": "error",
+                        "provider": "gemini",
+                    }
+
+                if 'You are "FinBuddy 🤖"' in raw_reply or "system prompt" in raw_reply.lower():
                     return {
                         "reply": get_arabic_fallback("safety_guardrail", mode=mode),
                         "status": "fallback",
@@ -328,49 +418,19 @@ class GeminiProvider(AIProvider):
                         "tokens_in": tokens_in,
                         "tokens_out": tokens_out,
                     }
-                return {
-                    "reply": get_arabic_fallback("general_error", mode=mode),
-                    "status": "error",
-                    "provider": "gemini",
-                }
 
-            first = candidates[0] or {}
-            parts = ((first.get("content") or {}).get("parts")) or []
-            raw_reply = "".join(
-                str(p.get("text") or "") for p in parts if isinstance(p, dict)
-            ).strip()
-
-            if not raw_reply:
-                finish_reason = str(first.get("finishReason") or "").upper()
-                if finish_reason == "SAFETY":
-                    return {
-                        "reply": get_arabic_fallback("safety_guardrail", mode=mode),
-                        "status": "fallback",
-                        "provider": "gemini",
-                        "tokens_in": tokens_in,
-                        "tokens_out": tokens_out,
-                    }
                 return {
-                    "reply": get_arabic_fallback("general_error", mode=mode),
-                    "status": "error",
-                    "provider": "gemini",
-                }
-
-            if 'You are "FinBuddy 🤖"' in raw_reply or "system prompt" in raw_reply.lower():
-                return {
-                    "reply": get_arabic_fallback("safety_guardrail", mode=mode),
-                    "status": "fallback",
+                    "reply": raw_reply,
+                    "status": "success",
                     "provider": "gemini",
                     "tokens_in": tokens_in,
                     "tokens_out": tokens_out,
                 }
 
             return {
-                "reply": raw_reply,
-                "status": "success",
+                "reply": get_arabic_fallback(last_error_status, mode=mode),
+                "status": last_error_status,
                 "provider": "gemini",
-                "tokens_in": tokens_in,
-                "tokens_out": tokens_out,
             }
 
         except httpx.TimeoutException as e:

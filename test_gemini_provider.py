@@ -116,3 +116,49 @@ def test_gemini_provider_handles_429_and_timeout():
     )
     assert res_to["status"] == "timeout"
     assert res_to["provider"] == "gemini"
+
+
+def test_gemini_provider_falls_back_on_404_and_disables_thinking_for_25():
+    seen_models = []
+    seen_thinking = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_models.append(str(request.url))
+        body = json.loads(request.content.decode("utf-8"))
+        seen_thinking.append(body.get("generationConfig", {}).get("thinkingConfig"))
+        if "gemini-2.5-flash" in str(request.url):
+            return httpx.Response(404, json={"error": {"message": "Model not found"}})
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {"content": {"parts": [{"text": "أهلاً بك! أنا معاك في تخطيط ميزانية العيلة."}]}, "finishReason": "STOP"}
+                ],
+                "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 12},
+            },
+        )
+
+    mock_http = httpx.Client(transport=httpx.MockTransport(handler))
+    res = GeminiProvider(api_key="k", http_client=mock_http, model="gemini-2.5-flash").generate_completion(
+        messages=[{"role": "user", "content": "مرحبا"}], mode="parent"
+    )
+    assert res["status"] == "success"
+    assert len(seen_models) == 2
+    assert "gemini-2.5-flash" in seen_models[0]
+    assert "gemini-2.0-flash" in seen_models[1]
+    assert seen_thinking[0] == {"thinkingBudget": 0}
+    assert seen_thinking[1] is None
+
+
+def test_gemini_provider_maps_api_key_invalid_to_not_configured():
+    client_bad_key = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(400, json={"error": {"message": "API key not valid. Please pass a valid API key."}})
+        )
+    )
+    res = GeminiProvider(api_key="bad", http_client=client_bad_key).generate_completion(
+        messages=[{"role": "user", "content": "hi"}], mode="parent"
+    )
+    assert res["status"] == "provider_not_configured"
+    assert res["provider"] == "gemini"
+

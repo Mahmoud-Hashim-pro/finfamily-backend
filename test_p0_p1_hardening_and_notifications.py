@@ -583,3 +583,49 @@ def test_serverless_neon_pooler_uses_nullpool():
     )
     assert proc.returncode == 0, proc.stderr
     assert "NULLPOOL_OK" in proc.stdout
+
+
+def test_admin_login_direct_password_when_mfa_optional(monkeypatch):
+    from core.config import is_admin_mfa_required
+
+    monkeypatch.setenv("ADMIN_MFA_REQUIRED", "false")
+    assert is_admin_mfa_required() is False
+
+    suffix = uuid.uuid4().hex[:8]
+    email = f"direct.admin.{suffix}@finfamily.com"
+    monkeypatch.setenv("ADMIN_EMAILS", email)
+
+    db = SessionLocal()
+    try:
+        fam = Family(name=f"Direct Admin Fam {suffix}", family_code=f"DA{suffix[:4].upper()}")
+        db.add(fam)
+        db.flush()
+        admin_user = User(
+            family_id=fam.id,
+            role=UserRole.parent,
+            full_name="Direct Admin",
+            email=email,
+            password_hash=hash_password("AdminDirect123!"),
+            is_active=True,
+            mfa_enabled=False,
+            token_version=1,
+        )
+        db.add(admin_user)
+        db.commit()
+    finally:
+        db.close()
+
+    res = client.post("/api/admin/auth/login", json={"email": email, "password": "AdminDirect123!"})
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["mfa_required"] is False
+    assert body["mfa_enrollment_required"] is False
+    assert body["access_token"]
+    assert body["admin"]["role"] == "admin"
+
+    # Returned token grants admin portal access AND /auth/me succeeds
+    ov = client.get("/api/admin/overview", headers={"Authorization": f"Bearer {body['access_token']}"})
+    assert ov.status_code == 200, ov.text
+    me = client.get("/api/auth/me", headers={"Authorization": f"Bearer {body['access_token']}"})
+    assert me.status_code == 200, me.text
+

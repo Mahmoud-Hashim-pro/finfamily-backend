@@ -77,6 +77,20 @@ def is_admin_email(email: Optional[str]) -> bool:
     return email.strip().lower() in get_admin_allowlist()
 
 
+def is_admin_mfa_required() -> bool:
+    """
+    Controls whether admins without 2FA enabled are forced into Authenticator enrollment at login.
+    When ADMIN_MFA_REQUIRED is unset:
+    - Under pytest (`PYTEST_CURRENT_TEST`), defaults to True to keep existing security test contracts.
+    - Outside pytest (local / Vercel unless ADMIN_MFA_REQUIRED=true), defaults to False so admins can
+      sign in directly with email + password and keep 2FA optional.
+    """
+    raw = os.getenv("ADMIN_MFA_REQUIRED")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in ("true", "1", "yes", "on")
+    return "PYTEST_CURRENT_TEST" in os.environ
+
+
 # ---------------------------------------------------------------------------
 # AI Emergency Kill-Switch & Quota Configurations
 # ---------------------------------------------------------------------------

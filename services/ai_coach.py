@@ -48,9 +48,9 @@ logger = logging.getLogger(__name__)
 load_dotenv(override=False)
 
 raw_key = os.getenv("OPENAI_API_KEY")
-api_key = raw_key.strip() if raw_key else None
+api_key = raw_key.strip().strip('"').strip("'") if raw_key else None
 raw_gemini_key = os.getenv("GEMINI_API_KEY")
-gemini_api_key = raw_gemini_key.strip() if raw_gemini_key else None
+gemini_api_key = raw_gemini_key.strip().strip('"').strip("'") if raw_gemini_key else None
 
 # BUG-018: Strict 10s provider budget (2s connect + 8s read) and bounded concurrency for AI calls.
 # max_retries=0: the SDK default (2 retries + backoff, honouring Retry-After) pushed a hung provider to ~31s,
@@ -69,7 +69,7 @@ def get_provider() -> AIProvider:
     global _provider
     if _provider is None:
         preferred = os.getenv("AI_PROVIDER", "").strip().lower()
-        active_gemini_key = (os.getenv("GEMINI_API_KEY") or gemini_api_key or "").strip() or None
+        active_gemini_key = (os.getenv("GEMINI_API_KEY") or gemini_api_key or "").strip().strip('"').strip("'") or None
         if preferred == "openai" and client is not None:
             _provider = OpenAIProvider(client=client, timeout=AI_PROVIDER_TIMEOUT)
         elif active_gemini_key and preferred != "openai":
